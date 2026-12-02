@@ -7,7 +7,9 @@ import 'package:flutter/services.dart';
 
 import '../../viewmodels/session_notifier.dart';
 import '../../core/utils/command_queue.dart';
+import '../../core/utils/count_progress.dart';
 import '../../core/utils/iot_ble_protocol.dart';
+import '../../core/utils/iot_clock_sync.dart';
 import '../../core/utils/request_id.dart';
 import '../repositories/ganadero_repository.dart';
 import 'api_client.dart';
@@ -107,13 +109,22 @@ class JetsonCountSnapshot {
   String get pid => fields['pid'] ?? 'No disponible';
   String get elapsedSec => fields['elapsed'] ?? fields['elapsedSec'] ?? '0';
   String get count => fields['count'] ?? 'unknown';
+  int? get countValue {
+    if (!RegExp(r'^\d+$').hasMatch(count)) return null;
+    final value = int.tryParse(count);
+    return value != null && value <= 1000000 ? value : null;
+  }
+
+  int? get observedAt => int.tryParse(fields['observed_at'] ?? '');
   String get reason => fields['reason'] ?? fields['finishReason'] ?? '';
   String get detail => fields['detail'] ?? '';
   bool get started => status == 'STARTED' || status == 'RUNNING';
   bool get running => status == 'STARTED' || status == 'RUNNING';
   String? get proof => fields['proof'];
   bool get finalResult =>
-      (status == 'STOPPED' || status == 'RESULT') && proof != null;
+      (status == 'STOPPED' || status == 'RESULT') &&
+      proof?.isNotEmpty == true &&
+      countValue != null;
   bool get failed => status == 'ERROR';
   bool get busy => status == 'BUSY';
   bool get ready => status == 'READY';
@@ -218,8 +229,34 @@ class Esp32BleBridgeService extends SessionNotifier {
   Completer<BluetoothDevice?>? _found;
   String? _requestId;
   String? _requestSession;
+  String _replyKind = 'R1';
+  late final IotClockSync _clockSync = IotClockSync(
+    api: _repository.synchronizeClock,
+    exchange: _exchangeClockFrame,
+    isCurrent: () => !disposed && _rx != null,
+  );
   final IotBleFrameDecoder _decoder = IotBleFrameDecoder();
   bool _sending = false;
+  final _progress = CountProgress();
+  String? _pendingSessionId;
+  bool _finalizationRequested = false;
+  bool _sessionReconciliationRequired = false;
+  Future<void>? _countQuery;
+
+  int? get lastValidCount => _progress.value;
+  DateTime? get lastCountAt => _progress.receivedAt;
+  String? get countWarning =>
+      _progress.warning ??
+      (_sessionReconciliationRequired
+          ? 'La sesión necesita comprobarse con el equipo y el servidor.'
+          : null);
+  bool get finalizationPending => _finalizationRequested;
+  bool get hasUnresolvedCount =>
+      _pendingSessionId != null ||
+      _latestCountStatus?.running == true ||
+      _latestCountStatus?.busy == true ||
+      _latestCountStatus?.finalResult == true;
+  int? sessionExpectedCount;
   int _generation = 0;
   Timer? _poll;
   int _pollFailures = 0;
@@ -251,7 +288,7 @@ class Esp32BleBridgeService extends SessionNotifier {
   JetsonStatusSnapshot? get latestJetsonStatus => _latestJetsonStatus;
   JetsonCountSnapshot? get latestCountStatus => _latestCountStatus;
   bool get isConnected => _state == Esp32BleBridgeState.connected;
-  bool get isSending => _sending;
+  bool get isSending => _sending || _commands.isBusy || _countQuery != null;
   bool get isBusy =>
       _state == Esp32BleBridgeState.scanning ||
       _state == Esp32BleBridgeState.connecting;
@@ -274,6 +311,14 @@ class Esp32BleBridgeService extends SessionNotifier {
   /// IndexedStack, asi que sin esto el resultado (y el boton "Guardar")
   /// seguian apareciendo al volver a la vista de conteo.
   void resetCountSession() {
+    _pendingSessionId = null;
+    _finalizationRequested = false;
+    _sessionReconciliationRequired = false;
+    _progress.reset();
+    sessionExpectedCount = null;
+    _repository.observacionesConteo = '';
+    _repository.observacionesFinales = '';
+    _repository.lugarConteo = '';
     _poll?.cancel();
     _poll = null;
     _pollFailures = 0;
@@ -287,8 +332,8 @@ class Esp32BleBridgeService extends SessionNotifier {
 
   void resumePolling() {
     _paused = false;
-    if (disposed || !isConnected) return;
-    if (_sending) {
+    if (disposed || !isConnected || !hasUnresolvedCount) return;
+    if (isSending) {
       _scheduleCountPoll();
       return;
     }
@@ -313,8 +358,14 @@ class Esp32BleBridgeService extends SessionNotifier {
     _poll?.cancel();
     _poll = null;
     _pollFailures = failures;
-    if (disposed || _paused || !isConnected) return;
-    if (_latestCountStatus?.running != true) return;
+    if (disposed || _paused || !isConnected || _sessionReconciliationRequired) {
+      return;
+    }
+    if (!hasUnresolvedCount ||
+        _latestCountStatus?.finalResult == true ||
+        _latestCountStatus?.failed == true) {
+      return;
+    }
     _poll = Timer(
       delay ?? _pollDelay(failures),
       () => unawaited(_runCountPoll()),
@@ -336,9 +387,15 @@ class Esp32BleBridgeService extends SessionNotifier {
 
   Future<void> _runCountPoll() async {
     _poll = null;
-    if (disposed || _paused || !isConnected) return;
-    if (_latestCountStatus?.running != true) return;
-    if (_sending) {
+    if (disposed || _paused || !isConnected || _sessionReconciliationRequired) {
+      return;
+    }
+    if (!hasUnresolvedCount ||
+        _latestCountStatus?.finalResult == true ||
+        _latestCountStatus?.failed == true) {
+      return;
+    }
+    if (isSending) {
       _scheduleCountPoll(failures: _pollFailures + 1);
       return;
     }
@@ -374,7 +431,10 @@ class Esp32BleBridgeService extends SessionNotifier {
     _errorMessage = null;
     _failure = Esp32BleBridgeFailure.none;
     _otherBluetoothDevices = const [];
-    _latestCountStatus = null;
+    if (!hasUnresolvedCount) {
+      _latestCountStatus = null;
+      _progress.reset();
+    }
     _latestJetsonStatus = null;
     _event('Buscando puente BLE', direction: 'BLE');
     _setState(Esp32BleBridgeState.scanning);
@@ -495,15 +555,20 @@ class Esp32BleBridgeService extends SessionNotifier {
       if (!device.isConnected) {
         throw Exception('Se perdio la conexion Bluetooth.');
       }
+      await _clockSync.ensure();
+      if (!_current(generation)) return;
       _setState(Esp32BleBridgeState.connected);
       _event('Puente conectado');
     } catch (error) {
       if (_current(generation)) {
+        final linked = _rx != null;
         await _release();
         final failure = _failureFor(error);
         _failure = failure;
         _errorMessage = error is BleConnectException
             ? error.message
+            : linked
+            ? _commandFailureMessage(error)
             : failureMessage(failure);
         _setState(_stateForFailure(failure));
         _event(_errorMessage!, direction: 'ERROR');
@@ -683,7 +748,12 @@ class Esp32BleBridgeService extends SessionNotifier {
   void _receive(List<int> bytes) {
     if (disposed) return;
     for (final frame in _decoder.add(bytes)) {
-      if (!IotBleProtocol.matchesReply(frame, _requestId, _requestSession) ||
+      if (!IotBleProtocol.matchesReply(
+            frame,
+            _requestId,
+            _requestSession,
+            expectedKind: _replyKind,
+          ) ||
           _reply == null ||
           _reply!.isCompleted) {
         continue;
@@ -692,7 +762,9 @@ class Esp32BleBridgeService extends SessionNotifier {
       _event(
         parts[0] == 'R1'
             ? 'R1 recibido id=${_shortId(parts[1])} estado=${parts[3]}'
-            : 'Puente reporto error: ${parts[3]}',
+            : parts[0] == 'B0'
+            ? 'Puente reporto error: ${parts[3]}'
+            : 'Respuesta horaria recibida: ${parts[0]}',
         direction: 'BLE RX',
       );
       _reply!.complete(frame);
@@ -706,14 +778,81 @@ class Esp32BleBridgeService extends SessionNotifier {
   /// captura al encolar (sesion vigente en ese momento) y la cola se invalida
   /// al desconectar o reconectar: una tarea de una conexion anterior no debe
   /// ejecutarse contra la conexion siguiente.
-  Future<void> sendCommand(String command) async {
+  Future<void> sendCommand(String command) {
+    if (command == 'ESTADOCONTEO' && _countQuery != null) return _countQuery!;
+    if (command == 'DETENERCONTEO' && hasUnresolvedCount) {
+      _finalizationRequested = true;
+      _poll?.cancel();
+      _poll = null;
+      notifyListeners();
+    }
+    final operation =
+        command == 'ESTADOCONTEO' && _sessionReconciliationRequired
+        ? _reconcileCountSession()
+        : _enqueueCommand(command);
+    if (command != 'ESTADOCONTEO') return operation;
+    late final Future<void> query;
+    query = operation.whenComplete(() {
+      if (identical(_countQuery, query)) {
+        _countQuery = null;
+        notifyListeners();
+      }
+    });
+    _countQuery = query;
+    return query;
+  }
+
+  Future<void> _reconcileCountSession() async {
+    final generation = _generation;
+    final active = await _repository.sesionActiva();
+    if (!_current(generation)) {
+      throw Exception('La conexión cambió durante la recuperación.');
+    }
+    if (active != null) {
+      if (active['predio_id'] != _repository.selectedPredio?['id'] ||
+          active['tropa_id'] != _repository.selectedTropaId) {
+        throw Exception(
+          'Hay una sesión activa en otro predio o tropa. Recupera su contexto antes de continuar.',
+        );
+      }
+      final id = active['session_id']?.toString();
+      if (id == null || !RegExp(r'^[a-f0-9]{32}$').hasMatch(id)) {
+        throw Exception('El servidor no confirmó una sesión recuperable.');
+      }
+      if (_pendingSessionId != id) {
+        _progress.reset();
+        _latestCountStatus = null;
+      }
+      _pendingSessionId = id;
+      final expected = active['cantidad_esperada'];
+      if (expected is int && expected >= 0) sessionExpectedCount = expected;
+    }
+    // H puede confirmar IDLE aunque la reserva anterior ya no admita Q/T.
+    await _enqueueCommand('ESTADO');
+    if (!hasUnresolvedCount) return;
+    if (active == null) {
+      throw Exception(
+        'El equipo y el servidor aún no coinciden sobre la sesión. Conserva el contexto y consulta de nuevo.',
+      );
+    }
+    _sessionReconciliationRequired = false;
+    await _enqueueCommand('ESTADOCONTEO');
+  }
+
+  Future<void> _enqueueCommand(String command) async {
     final generation = _generation;
     final sessionId = sessionCommands.contains(command)
         ? _sessionForCommand()
         : null;
-    await _commands.add<void>(
-      () => _sendCommand(command, sessionId: sessionId),
-    );
+    try {
+      await _commands.add<void>(
+        () => _sendCommand(command, sessionId: sessionId),
+      );
+    } finally {
+      // La cola libera su contador en una microtarea posterior a la operación.
+      await Future<void>.value();
+      if (_current(generation)) notifyListeners();
+    }
     if (!_current(generation)) {
       throw Exception(
         'Conexion interrumpida. Consulta el estado al reconectar.',
@@ -726,9 +865,77 @@ class Esp32BleBridgeService extends SessionNotifier {
   /// `null` si la app no conoce una sesion real ('none' o el marcador local):
   /// en ese caso el backend decide con la sesion activa del equipo.
   String? _sessionForCommand() {
-    final sessionId = _latestCountStatus?.sessionId;
+    final sessionId = _pendingSessionId ?? _latestCountStatus?.sessionId;
     if (sessionId == null || sessionId.length != 32) return null;
     return sessionId;
+  }
+
+  Future<String> _exchangeClockFrame(
+    String frame,
+    String request,
+    String replyKind,
+  ) async {
+    final generation = _generation;
+    final parts = frame.split('|');
+    if (frame.length > IotBleProtocol.commandLimit ||
+        parts.length < 2 ||
+        parts[1] != request ||
+        parts[0] != (replyKind == 'B1' ? 'A1' : 'F1')) {
+      throw Exception('El servidor devolvió una sincronización inválida.');
+    }
+    _requestId = request;
+    _requestSession = '-';
+    _replyKind = replyKind;
+    _decoder.reset();
+    final reply = Completer<String>();
+    _reply = reply;
+    try {
+      final payload = ascii.encode('~$frame\n');
+      final writing = Stopwatch()..start();
+      for (
+        var offset = 0;
+        offset < payload.length;
+        offset += IotBleProtocol.chunkSize
+      ) {
+        if (!_current(generation) || _rx == null) {
+          throw Exception('Conexión interrumpida.');
+        }
+        final remaining = IotBleProtocol.writeTimeout - writing.elapsed;
+        if (remaining <= Duration.zero) {
+          throw TimeoutException('Escritura BLE vencida');
+        }
+        await _rx!
+            .write(
+              payload.sublist(
+                offset,
+                (offset + IotBleProtocol.chunkSize).clamp(0, payload.length),
+              ),
+              withoutResponse: false,
+            )
+            .timeout(remaining);
+      }
+      final response = await reply.future.timeout(
+        IotBleProtocol.responseTimeout,
+      );
+      if (!_current(generation) || response.isEmpty) {
+        throw Exception('Conexión interrumpida.');
+      }
+      if (response.startsWith('B0|')) {
+        throw Exception(_bridgeErrorMessage(response));
+      }
+      return response;
+    } on TimeoutException {
+      throw Exception(
+        'No se pudo sincronizar el equipo. Revisa la conexión y las versiones del software.',
+      );
+    } finally {
+      if (identical(_reply, reply)) {
+        _reply = null;
+        _requestId = null;
+        _requestSession = null;
+        _replyKind = 'R1';
+      }
+    }
   }
 
   Future<void> _sendCommand(String command, {String? sessionId}) async {
@@ -741,6 +948,10 @@ class Esp32BleBridgeService extends SessionNotifier {
     notifyListeners();
     final generation = _generation;
     try {
+      await _clockSync.ensure(force: command == 'INICIARCONTEO');
+      if (!_current(generation) || !isConnected) {
+        throw Exception('Conexion interrumpida.');
+      }
       _event(
         'Solicitando ticket: $command -> ${_repository.apiBaseOrigin}',
         direction: 'API',
@@ -750,11 +961,25 @@ class Esp32BleBridgeService extends SessionNotifier {
         newRequestId(),
         sessionId: sessionId,
       );
+      if (_current(generation) &&
+          (command == 'INICIARCONTEO' || sessionExpectedCount == null)) {
+        final expected = ticket['cantidad_esperada'];
+        if (expected is num) sessionExpectedCount = expected.toInt();
+      }
       if (!_current(generation) || !isConnected) {
         throw Exception('Conexion interrumpida.');
       }
       _requestId = ticket['request_id'] as String;
       _requestSession = ticket['session_id'] as String;
+      if (ticket['command'] == 'S' ||
+          (ticket['command'] == 'Q' && _pendingSessionId == null)) {
+        if (_pendingSessionId != _requestSession) {
+          _progress.reset();
+          _latestCountStatus = null;
+          _finalizationRequested = false;
+        }
+        _pendingSessionId = _requestSession;
+      }
       _decoder.reset();
       _event(
         'Ticket listo cmd=${ticket['command']} id=${_shortId(_requestId)} session=${_shortId(ticket['session_id'] as String?)}',
@@ -827,6 +1052,8 @@ class Esp32BleBridgeService extends SessionNotifier {
         (key, value) => MapEntry(key, value?.toString() ?? ''),
       );
       if (verified['proof'] == null) fields.remove('proof');
+      // El backend verificó esta misma trama R1 antes de usar su fecha.
+      fields['observed_at'] = frame.split('|')[5];
       if (command == 'ESTADO') {
         _latestJetsonStatus = JetsonStatusSnapshot(
           fields: {'hostname': fields['device_id'] ?? 'Jetson'},
@@ -839,13 +1066,30 @@ class Esp32BleBridgeService extends SessionNotifier {
         if (fields['status'] == 'IDLE' &&
             _latestCountStatus?.finalResult != true) {
           _latestCountStatus = null;
+          _pendingSessionId = null;
+          _finalizationRequested = false;
+          _sessionReconciliationRequired = false;
+          _progress.reset();
         }
       } else {
-        _latestCountStatus = JetsonCountSnapshot(
+        final next = JetsonCountSnapshot(
           fields: fields,
           receivedAt: DateTime.now(),
           rawMessage: '',
         );
+        if (_progress.accept(
+          session: next.sessionId,
+          count: next.countValue,
+          received: next.receivedAt,
+          observed: next.observedAt,
+          isTerminal: next.finalResult,
+        )) {
+          _latestCountStatus = next;
+          if (next.finalResult || next.failed || next.status == 'IDLE') {
+            _finalizationRequested = false;
+          }
+          if (next.failed || next.status == 'IDLE') _pendingSessionId = null;
+        }
         _scheduleCountPoll();
       }
       _event('Respuesta verificada: ${fields['status']}');
@@ -855,6 +1099,8 @@ class Esp32BleBridgeService extends SessionNotifier {
         );
       }
     } on TimeoutException {
+      if (!_current(generation)) rethrow;
+      _clockSync.reset();
       _event('Timeout esperando R1 de Jetson', direction: 'ERROR');
       throw Exception(
         'El prototipo no respondio. Consulta el estado antes de repetir.',
@@ -862,26 +1108,30 @@ class Esp32BleBridgeService extends SessionNotifier {
     } catch (error) {
       // Un comando cancelado no debe parecer exitoso ni alterar la nueva conexion.
       if (!_current(generation)) rethrow;
+      _clockSync.reset();
       if (sessionCommands.contains(command) && isStaleSessionError(error)) {
         _event(
-          'La sesion ya no existe en el equipo; inicia un conteo nuevo.',
+          'La sesión requiere reconciliar el equipo con el servidor.',
           direction: 'STATUS',
         );
         if (_latestCountStatus?.finalResult != true) {
-          _latestCountStatus = null;
-          _errorMessage = null;
+          _errorMessage = 'La sesión requiere comprobar el estado del equipo.';
+          _sessionReconciliationRequired = true;
         }
-        return;
+        rethrow;
       }
       final message = _commandFailureMessage(error);
       _event(message, direction: 'ERROR');
       throw Exception(message);
     } finally {
-      _reply = null;
-      _requestId = null;
-      _requestSession = null;
-      _sending = false;
-      notifyListeners();
+      if (_current(generation)) {
+        _reply = null;
+        _requestId = null;
+        _requestSession = null;
+        _sending = false;
+        _scheduleCountPoll();
+        notifyListeners();
+      }
     }
   }
 
@@ -940,6 +1190,7 @@ class Esp32BleBridgeService extends SessionNotifier {
   }
 
   Future<void> _release() async {
+    _clockSync.reset();
     _poll?.cancel();
     _poll = null;
     _pollFailures = 0;
@@ -973,7 +1224,12 @@ class Esp32BleBridgeService extends SessionNotifier {
   Future<void> disconnect() async {
     ++_generation;
     _commands.invalidate();
-    _latestCountStatus = null;
+    _countQuery = null;
+    if (!hasUnresolvedCount) {
+      _latestCountStatus = null;
+      sessionExpectedCount = null;
+      _progress.reset();
+    }
     _latestJetsonStatus = null;
     _setState(Esp32BleBridgeState.disconnected);
     await _release();

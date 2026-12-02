@@ -52,6 +52,7 @@ inline bool split(char *text, char **fields, size_t expected) {
 struct Envelope {
   char request[33] = {};
   char session[33] = {};
+  char kind = 'C';
 };
 
 inline bool commandEnvelope(const char *text, Envelope &out) {
@@ -59,6 +60,20 @@ inline bool commandEnvelope(const char *text, Envelope &out) {
   char copy[COMMAND_LIMIT + 1];
   strcpy(copy, text);
   char *fields[6];
+  if (strncmp(text, "A1|", 3) == 0 || strncmp(text, "F1|", 3) == 0) {
+    const bool begin = text[0] == 'A';
+    if (!split(copy, fields, begin ? 4 : 6) || !hexId(fields[1]) ||
+        strlen(fields[2]) != 16 || !hexId(fields[begin ? 3 : 5])) return false;
+    for (size_t i = 0; i < 16; ++i) {
+      if (!((fields[2][i] >= '0' && fields[2][i] <= '9') ||
+            (fields[2][i] >= 'a' && fields[2][i] <= 'f'))) return false;
+    }
+    if (!begin && (!hexId(fields[3]) || strlen(fields[4]) != 13 || !decimal(fields[4], 13))) return false;
+    strcpy(out.request, fields[1]);
+    strcpy(out.session, "-");
+    out.kind = begin ? 'A' : 'F';
+    return true;
+  }
   if (!split(copy, fields, 6) || strcmp(fields[0], "C1") != 0 ||
       !hexId(fields[1]) || !decimal(fields[2], 11) || !hexId(fields[5])) return false;
   if (strlen(fields[3]) != 1 || strchr("HPSTQR", fields[3][0]) == nullptr) return false;
@@ -66,6 +81,7 @@ inline bool commandEnvelope(const char *text, Envelope &out) {
   if (global ? strcmp(fields[4], "-") != 0 : !hexId(fields[4])) return false;
   strcpy(out.request, fields[1]);
   strcpy(out.session, fields[4]);
+  out.kind = 'C';
   return true;
 }
 
@@ -74,6 +90,21 @@ inline bool responseEnvelope(const char *text, Envelope &out) {
   char copy[RESPONSE_LIMIT + 1];
   strcpy(copy, text);
   char *fields[8];
+  if (strncmp(text, "B1|", 3) == 0 || strncmp(text, "K1|", 3) == 0) {
+    const bool challenge = text[0] == 'B';
+    if (!split(copy, fields, challenge ? 5 : 7) || !hexId(fields[1]) ||
+        strlen(fields[2]) != 16 || !hexId(fields[3]) || !hexId(fields[challenge ? 4 : 6])) return false;
+    for (size_t i = 0; i < 16; ++i) {
+      if (!((fields[2][i] >= '0' && fields[2][i] <= '9') ||
+            (fields[2][i] >= 'a' && fields[2][i] <= 'f'))) return false;
+    }
+    if (!challenge && ((strcmp(fields[4], "OK") != 0 && strcmp(fields[4], "RETRY") != 0 &&
+                       strcmp(fields[4], "BUSY") != 0) || !decimal(fields[5], 13))) return false;
+    strcpy(out.request, fields[1]);
+    strcpy(out.session, "-");
+    out.kind = challenge ? 'A' : 'F';
+    return true;
+  }
   if (!split(copy, fields, 8) || strcmp(fields[0], "R1") != 0 ||
       !hexId(fields[1]) || !hexId(fields[7]) ||
       (strcmp(fields[2], "-") != 0 && !hexId(fields[2])) ||
@@ -86,6 +117,7 @@ inline bool responseEnvelope(const char *text, Envelope &out) {
   if (!known) return false;
   strcpy(out.request, fields[1]);
   strcpy(out.session, fields[2]);
+  out.kind = 'C';
   return true;
 }
 
@@ -138,7 +170,7 @@ class Transaction {
            elapsed(now, sentAt, RETRY_INTERVAL_MS);
   }
   bool matches(const Envelope &response) const {
-    return active && strcmp(response.request, ids.request) == 0 && strcmp(response.session, ids.session) == 0;
+    return active && response.kind == ids.kind && strcmp(response.request, ids.request) == 0 && strcmp(response.session, ids.session) == 0;
   }
   bool sameCommand(const char *frame) const { return active && strcmp(command, frame) == 0; }
 

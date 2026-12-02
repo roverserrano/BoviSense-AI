@@ -13,6 +13,10 @@ import fcntl
 import numpy as np
 import tensorrt as trt
 
+from trusted_clock import worker_clock
+
+APPLICATION_CLOCK = worker_clock()
+
 try:
     from cuda.bindings import runtime as cudart
 except Exception:
@@ -43,7 +47,7 @@ PERF_STATS = {
     "frames_dropped": 0,
     "source_fps": None,
     "source_frame_count": None,
-    "started_at": time.time(),
+    "started_at": time.monotonic(),
     "ended_at": None,
 }
 
@@ -92,7 +96,7 @@ def reset_runtime_stats():
         PERF_STATS["frames_dropped"] = 0
         PERF_STATS["source_fps"] = None
         PERF_STATS["source_frame_count"] = None
-        PERF_STATS["started_at"] = time.time()
+        PERF_STATS["started_at"] = time.monotonic()
         PERF_STATS["ended_at"] = None
 
 
@@ -139,7 +143,7 @@ def emit_worker_status(status, detail="", visible_count=None):
         "session": WORKER_SESSION_ID,
         "status": status,
         "detail": detail,
-        "updatedAt": time.time(),
+        "updatedAt": APPLICATION_CLOCK.now(),
         "count": stats["total_unique_count"],
         "last_visible_count": stats["last_visible_count"],
         "max_visible_count": stats["max_visible_count"],
@@ -169,7 +173,7 @@ def emit_worker_result(reason):
     result_status = "finished" if reason in SUCCESS_REASONS else "error"
     final_count = stats["total_unique_count"] if result_status == "finished" else None
     count_text = "unknown" if final_count is None else str(int(final_count))
-    ended_at = time.time()
+    ended_at = time.monotonic()
     elapsed_s = ended_at - float(perf.get("started_at") or ended_at)
     processing_fps = stats["frames_processed"] / max(elapsed_s, 1e-6)
     payload = {
@@ -185,7 +189,7 @@ def emit_worker_result(reason):
         "elapsed_s": elapsed_s,
         "processing_fps": processing_fps,
         "source_fps": perf["source_fps"],
-        "updatedAt": time.time(),
+        "updatedAt": APPLICATION_CLOCK.now(),
         "partial_count": stats["total_unique_count"],
         **WORKER_METADATA,
     }
@@ -1700,7 +1704,7 @@ class RoboflowBoTSORTBovineTracker:
             "score": float(score),
             "cls_id": int(cls_id),
             "frame_index": self.frame_index,
-            "timestamp": time.time(),
+            "timestamp": time.monotonic(),
             "velocity": velocity,
             "descriptor": hsv_crop_descriptor(frame, bbox),
         }
@@ -1712,12 +1716,12 @@ class RoboflowBoTSORTBovineTracker:
             return
         stored = dict(info)
         stored["identity_id"] = identity_id
-        stored["lost_timestamp"] = time.time()
+        stored["lost_timestamp"] = time.monotonic()
         stored["lost_frame_index"] = self.frame_index
         self.identity_memory[identity_id] = stored
 
     def _cleanup_identity_memory(self):
-        now = time.time()
+        now = time.monotonic()
         active_identities = set(self.track_to_identity.get(tid) for tid in self.visible_track_ids)
         active_identities.discard(None)
         for identity_id, info in list(self.identity_memory.items()):
@@ -1729,7 +1733,7 @@ class RoboflowBoTSORTBovineTracker:
                 self.identity_memory.pop(identity_id, None)
 
     def _reid_score(self, new_info, old_info):
-        now = time.time()
+        now = time.monotonic()
         dt = now - float(old_info.get("lost_timestamp", old_info.get("timestamp", now)))
         if dt < 0.0 or dt > self.reid_max_seconds:
             return None
@@ -1883,7 +1887,7 @@ class RoboflowBoTSORTBovineTracker:
             return []
 
         self._cleanup_identity_memory()
-        now = time.time()
+        now = time.monotonic()
         active_identities = set(self.track_to_identity.get(tid) for tid in self.visible_track_ids)
         active_identities.discard(None)
         tracks = []
@@ -2375,7 +2379,7 @@ def infer_worker(
                 video_mode=video_mode,
             )
         emit_worker_status("running", "detector_ready")
-        t0 = time.time()
+        t0 = time.monotonic()
         last_status_at = 0.0
         last_metric_at = 0.0
         frames = 0
@@ -2437,7 +2441,7 @@ def infer_worker(
             inference_ms_sum += inference_ms
             tracking_ms_sum += tracking_ms
             total_ms_sum += total_ms
-            now = time.time()
+            now = time.monotonic()
             if now - last_status_at >= 1.0:
                 emit_worker_status(
                     "running",
@@ -2516,7 +2520,7 @@ def infer_worker(
             frames += 1
             processed_frames += 1
             if frames >= 10:
-                t1 = time.time()
+                t1 = time.monotonic()
                 fps = frames / max(t1 - t0, 1e-6)
                 t0 = t1
                 frames = 0

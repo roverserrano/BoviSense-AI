@@ -1,18 +1,156 @@
-.env
+# Entornos privados: SMTP, Firebase Admin, clave IoT y configuracion local.
+.env*
+*.env
+*.env.*
+.envrc
+.envrc.*
+.direnv/
+
+# Solo plantillas sin valores reales pueden versionarse.
+!.env.example
+!.env.sample
+!.env.template
+!.env.*.example
+!.env.*.sample
+!.env.*.template
+!*.env.example
+!*.env.sample
+!*.env.template
+
+# Credenciales de servidor y archivos privados, en cualquier modulo.
+*firebase-adminsdk*.json
+firebase-admin*.json
+firebase-tools.json
+*service-account*.json
+*service_account*.json
+*serviceAccount*.json
+*credentials*.json
+*secrets*.json
+private-key*.json
+private_key*.json
+secrets.yaml
+secrets.yml
+secrets.toml
+secrets.properties
+secrets.ini
+credentials/
+.credentials/
+secrets/
+.secrets/
+private-config/
+application_default_credentials.json
+auth.json
+tokens.json
+token.json
+*.secret
+*.token
+IOT_SHARED_SECRET
+iot_shared_secret.txt
+iot-shared-secret.txt
+
+# Plantillas de credenciales: deben contener unicamente ejemplos ficticios.
+!*service-account*.example.json
+!*service_account*.example.json
+!*serviceAccount*.example.json
+!*credentials*.example.json
+!*secrets*.example.json
+
+# Claves privadas, firmas de aplicaciones y sesiones de herramientas.
+*.pem
+*.key
+*.p12
+*.pfx
+*.p8
+*.jks
+*.keystore
+*.mobileprovision
+*.provisionprofile
+key.properties
+keystore.properties
+signing.properties
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+id_ed448
+.ssh/
+.aws/
+.azure/
+.kube/
+.gcloud/
+**/.config/gcloud/
+.git-credentials
+.netrc
+.npmrc
+.pypirc
+.vercel/
+.auth/
+storageState*.json
+storage-state*.json
+cookies*.json
+cookies*.txt
+
+# Datos reales, copias de seguridad y estado persistente de Jetson.
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.db
+*.db-*
+*.dump
+*.sql.gz
+*.sql.zip
+*dump*.sql
+*backup*.sql
+*.bak
+backups/
+backup/
+respaldos/
+firebase-export*/
+firestore-export*/
+emulator-export*/
+emulator-data/
+auth_export*.json
+users-export*.json
+usuarios-export*.json
+bovisense-*-backup*/
+bovisense-count-*/
+bovisense*.lock
+/jetson/state/
+/jetson/logs/
+/jetson/captures/
+/jetson/recordings/
+/jetson/status*.json
+/jetson/result*.json
+uploads/
+private-uploads/
+bovisense-ai
+
+# Logs y trazas pueden contener datos de usuarios o cabeceras de autenticacion.
+*.log
+*.log.*
+logs/
+*.har
+*.hprof
+*.dmp
+
+# Dependencias, caches y compilaciones locales.
+node_modules/
+__pycache__/
+.venv/
+venv/
+env_detection/
+.firebase/
+/comunicacion-iot/esp32/**/build/
+
+# Preferencias y notas locales ya excluidas por el proyecto.
 .codex
 .metadata
-/backend/aplicacion-cabfa-firebase-adminsdk-*.json
 pasos.txt
 revicion.txt
-node_modules/
-*-debug.log
-.firebase/
 skills-lock.json
 AGENTS.md
-firebase.json
-google-services.json
-/frontend/run_usb.sh 
-__pycache__/
+/frontend/run_usb.sh
 CHANGELOG.md
 .agents
 .github
@@ -20,6 +158,6 @@ CONTRIBUTING.md
 README.md
 skills.lock.json
 DESIGN.md
-# Nota (2026-10-12): AGENTS.md y los google-services.json se versionan a
-# proposito (documentacion de traspaso y configuracion publica de cliente
-# Firebase). Las reglas de ignore no aplican a archivos ya rastreados.
+# Configuracion publica de cliente Firebase, reglas, indices, manifests y
+# lockfiles se conservan: no son las claves privadas de Firebase Admin SDK.
+# .gitignore no deja de rastrear archivos que ya estaban versionados.

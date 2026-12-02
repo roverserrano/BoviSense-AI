@@ -7,6 +7,133 @@ function createIotService(db) {
     const deviceRef = () => db.collection('IotDevices').doc(deviceId());
     const sessions = db.collection('IotSessions');
     const tickets = db.collection('IotCommands');
+    const ACTIVE_SESSION_STATUSES = new Set(['PENDING', 'STARTED', 'RUNNING', 'BUSY']);
+    const herdType = data => (data?.tipo === 'engorda' ? 'engorda' : 'general');
+
+    function activeSessionData(id, data) {
+        return { id, ...data };
+    }
+
+    async function findActiveSession(tx, uid, predioId = null, tropaId = null) {
+        // El lease puede haber vencido por una desconexion BLE. La sesion
+        // persistida sigue siendo la fuente de verdad para impedir que se
+        // cambie de contexto o se abra otra sesion silenciosamente.
+        const snapshot = await tx.get(sessions.where('uid', '==', uid));
+        const active = snapshot.docs
+            .map(doc => activeSessionData(doc.id, doc.data()))
+            .filter(data => data.saved !== true && ACTIVE_SESSION_STATUSES.has(data.status))
+            // Las sesiones antiguas sin predio pertenecen al modelo anterior;
+            // no deben recuperarse ni bloquear un conteo del modelo nuevo.
+            .filter(data => Boolean(data.predio_id))
+            .filter(data => predioId == null || data.predio_id === predioId)
+            .filter(data => tropaId == null || (data.tropa_id ?? null) === tropaId)
+            .sort((a, b) => {
+                const millis = value => value?.toMillis ? value.toMillis() : value instanceof Date ? value.getTime() : 0;
+                return millis(b.started_at) - millis(a.started_at);
+            });
+        return active[0] || null;
+    }
+
+    const lugarPaso = value => value == null || value === '' ? '' : text(value, 'Lugar de paso', 120);
+
+    function assertContext(body, session, required = false) {
+        if ((required || Object.hasOwn(body, 'predio_id'))
+            && documentId(body.predio_id) !== session.predio_id) {
+            throw new HttpError(409, 'El predio no coincide con la sesion activa.');
+        }
+        if ((required || Object.hasOwn(body, 'tropa_id'))
+            && (body.tropa_id == null ? null : documentId(body.tropa_id)) !== (session.tropa_id ?? null)) {
+            throw new HttpError(409, 'La tropa no coincide con la sesion activa.');
+        }
+        if (Object.hasOwn(body, 'lugar_paso') && lugarPaso(body.lugar_paso) !== (session.lugar_paso ?? '')) {
+            throw new HttpError(409, 'El lugar de paso no coincide con la sesion activa.');
+        }
+    }
+
+    async function loadContext(tx, uid, predioId, tropaId, minCount = 1) {
+        const userRef = db.collection('Usuarios').doc(uid);
+        const fincaRef = userRef.collection('Fincas').doc('general');
+        const user = await tx.get(userRef);
+        const finca = await tx.get(fincaRef);
+        const predio = await tx.get(fincaRef.collection('Predios').doc(predioId));
+        if (!finca.exists) throw new HttpError(400, 'Configura la finca antes del conteo.');
+        if (!predio.exists) throw new HttpError(404, 'Predio no encontrado.');
+        const data = predio.data();
+        if (data.archivado !== false) throw new HttpError(400, 'El predio debe estar activo.');
+        const uso = data.uso ?? 'mixto';
+        if (!['rotacion', 'engorda', 'mixto'].includes(uso)) {
+            throw new HttpError(409, 'Revisa el uso del predio antes de contar.');
+        }
+        const assertCompatible = tipo => {
+            if (uso === 'mixto' || (uso === 'rotacion' && tipo === 'general')
+                || (uso === 'engorda' && tipo === 'engorda')) return;
+            throw new HttpError(409, 'Hay una tropa incompatible con el uso del predio. Revisa sus existencias antes de contar.');
+        };
+        let tropaNombre = null;
+        let tropaTipo = null;
+        const tropaNombres = new Map();
+        const tropaTipos = new Map();
+        if (tropaId) {
+            const tropa = await tx.get(fincaRef.collection('Tropas').doc(tropaId));
+            if (!tropa.exists) throw new HttpError(404, 'Tropa no encontrada.');
+            tropaNombre = tropa.data().nombre || tropaId;
+            tropaTipo = herdType(tropa.data());
+            assertCompatible(tropaTipo);
+            tropaNombres.set(tropaId, tropaNombre);
+            tropaTipos.set(tropaId, tropaTipo);
+        }
+        // Los campos permiten consultar tanto ids compuestos como los ids
+        // generados por farmService sin acoplar el conteo a su codificacion.
+        const balances = await tx.get(fincaRef.collection('Existencias').where('predio_id', '==', predioId));
+        const stocks = balances.docs.filter(stock => !tropaId || stock.data().tropa_id === tropaId);
+        let cantidad = 0;
+        const tropas = new Set();
+        for (const stock of stocks) {
+            const item = stock.data();
+            const id = documentId(item.tropa_id);
+            if (item.predio_id !== predioId || (tropaId && id !== tropaId)) {
+                throw new HttpError(400, 'La existencia no corresponde al contexto solicitado.');
+            }
+            const stockQuantity = integer(item.cantidad, 'Existencia');
+            cantidad += stockQuantity;
+            if (stockQuantity > 0) tropas.add(id);
+        }
+        // El historico debe conservar nombres legibles, no solo IDs, incluso
+        // cuando el conteo abarca todas las tropas del predio.
+        for (const id of tropas) {
+            if (tropaNombres.has(id)) continue;
+            const tropa = await tx.get(fincaRef.collection('Tropas').doc(id));
+            if (!tropa.exists) throw new HttpError(409, 'Hay existencias sin una tropa registrada. Revisa el inventario del predio.');
+            const tipo = herdType(tropa.data());
+            assertCompatible(tipo);
+            tropaNombres.set(id, tropa.data().nombre || id);
+            tropaTipos.set(id, tipo);
+        }
+        if (minCount > 0 && tropas.size === 0) {
+            throw new HttpError(400, tropaId
+                ? 'La tropa no tiene existencias asignadas en este predio.'
+                : 'El predio no tiene tropas con existencias para iniciar el conteo.');
+        }
+        const profile = user.data() || {};
+        return {
+            predio_id: predioId, tropa_id: tropaId,
+            tropa_nombre: tropaNombre,
+            tropa_tipo: tropaTipo,
+            cantidad_esperada: integer(cantidad, 'Cantidad esperada', minCount),
+            nombre_finca: text(finca.data().nombre_finca ?? finca.data().nombre, 'Nombre de finca'),
+            nombre_predio: text(data.nombre_predio ?? data.nombre, 'Nombre de predio'),
+            municipio: data.municipio ?? null, superficie_ha: data.superficie_ha ?? null,
+            uso: data.uso ?? null,
+            ...Object.fromEntries(['ubicacion', 'departamento', 'comunidad', 'referencia', 'latitud', 'longitud']
+                .filter(key => data[key] !== undefined).map(key => [key, data[key]])),
+            operador_nombre: [profile.nombre, profile.apellidos].filter(Boolean).join(' ').trim(),
+            tropas_incluidas: [...tropas].sort(),
+            tropas_incluidas_nombres: [...tropas].sort().map(id => ({
+                id, nombre: tropaNombres.get(id) || id,
+                tipo: tropaTipos.get(id) || 'general',
+            })),
+        };
+    }
 
     async function issue(uid, input) {
         const body = object(input);
@@ -15,6 +142,9 @@ function createIotService(db) {
             ? COMMANDS[body.command]
             : null;
         if (!requested) throw new HttpError(400, 'Comando no permitido.');
+        const predioId = requested === 'S' ? documentId(body.predio_id) : null;
+        const tropaId = requested === 'S' && body.tropa_id != null ? documentId(body.tropa_id) : null;
+        const lugar = requested === 'S' ? lugarPaso(body.lugar_paso) : '';
         const issuedAtMs = Date.now();
         const now = Math.floor(issuedAtMs / 1000);
         return db.runTransaction(async tx => {
@@ -22,15 +152,23 @@ function createIotService(db) {
             const prior = await tx.get(ticketRef);
             if (prior.exists) {
                 const data = prior.data();
+                let expected = null;
                 if (data.uid !== uid || data.requested !== requested
                     || (body.session_id && body.session_id !== data.session_id)) {
                     throw new HttpError(409, 'Solicitud ya utilizada.');
                 }
+                if (['S', 'Q', 'T', 'R'].includes(requested)) {
+                    const session = await tx.get(sessions.doc(data.session_id));
+                    if (!session.exists || session.data().uid !== uid) throw new HttpError(403, 'Sesion invalida.');
+                    assertContext(body, session.data(), requested === 'S');
+                    expected = session.data().cantidad_esperada;
+                }
                 if (data.expires < now) throw new HttpError(409, 'La solicitud vencio. Consulta el estado del equipo.');
-                return data;
+                return { ...data, cantidad_esperada: expected };
             }
             let command = requested;
             let sessionId = '-';
+            let expected = null;
             const device = await tx.get(deviceRef());
             const active = device.data() || {};
             if (['S', 'T', 'Q', 'R'].includes(command)) {
@@ -38,18 +176,36 @@ function createIotService(db) {
                     if (active.lease_until > now) {
                         if (active.uid !== uid) throw new HttpError(409, 'El equipo esta ocupado por otra sesion.');
                         sessionId = active.session_id;
+                        const session = await tx.get(sessions.doc(sessionId));
+                        if (!session.exists || session.data().uid !== uid) throw new HttpError(403, 'Sesion invalida.');
+                        assertContext(body, session.data(), true);
+                        expected = session.data().cantidad_esperada;
                         command = 'Q';
                     } else {
-                        const config = await tx.get(db.collection('Usuarios').doc(uid).collection('ConfiguracionSistema').doc('general'));
-                        if (!config.exists) throw new HttpError(400, 'Configura la finca antes del conteo.');
-                        sessionId = requestId;
-                        tx.create(sessions.doc(sessionId), {
-                            uid, device_id: deviceId(),
-                            cantidad_esperada: integer(config.data().cantidad_esperada, 'Cantidad esperada', 1),
-                            nombre_finca: text(config.data().nombre_finca, 'Nombre de finca'),
-                            started_at: new Date(), status: 'PENDING',
-                        });
-                        tx.set(deviceRef(), { uid, session_id: sessionId, lease_until: now + 900 });
+                        const existing = await findActiveSession(tx, uid);
+                        if (existing) {
+                            if (existing.predio_id !== predioId
+                                || (existing.tropa_id ?? null) !== (tropaId ?? null)) {
+                                throw new HttpError(409, 'Hay un conteo activo en otro predio o tropa. Termina o recupera esa sesion antes de iniciar otro.');
+                            }
+                            // Recuperacion tras una desconexion: se reutiliza la
+                            // sesion y su cantidad esperada; no se crea otra.
+                            sessionId = existing.id;
+                            expected = existing.cantidad_esperada;
+                            command = 'Q';
+                            tx.set(deviceRef(), { uid, session_id: sessionId, lease_until: now + 900 });
+                        } else {
+                            const context = await loadContext(tx, uid, predioId, tropaId);
+                            expected = context.cantidad_esperada;
+                            sessionId = requestId;
+                            tx.create(sessions.doc(sessionId), {
+                                uid, device_id: deviceId(),
+                                ...context, lugar_paso: lugar,
+                                observaciones_iniciales: body.observaciones_iniciales ? text(body.observaciones_iniciales, 'Observación inicial', 1000) : '',
+                                started_at: new Date(), status: 'PENDING',
+                            });
+                            tx.set(deviceRef(), { uid, session_id: sessionId, lease_until: now + 900 });
+                        }
                     }
                 } else {
                     sessionId = body.session_id ? hexId(body.session_id) : active.session_id;
@@ -57,11 +213,14 @@ function createIotService(db) {
                     const session = await tx.get(sessions.doc(sessionId));
                     if (!session.exists || session.data().uid !== uid) throw new HttpError(403, 'La sesion no pertenece al usuario.');
                     if (active.session_id !== sessionId) throw new HttpError(409, 'Esta sesion ya no esta en el equipo.');
+                    assertContext(body, session.data());
+                    expected = session.data().cantidad_esperada;
                 }
             }
             const expires = now + 60;
             const frame = commandFrame({ requestId, expires, command, sessionId });
             const data = { uid, requested, command, request_id: requestId, session_id: sessionId, frame, issued: now,
+                cantidad_esperada: expected,
                 issued_at_ms: issuedAtMs, lease_session_id: active.session_id || null,
                 expires, expires_at: new Date((now + 86400) * 1000) };
             tx.create(ticketRef, data);
@@ -135,13 +294,46 @@ function createIotService(db) {
                     && data.lease_session_id === deviceData.session_id);
             const newerLeaseState = leaseSession && issuedAtMs < (leaseSession.data()?.last_response_issued_ms || 0);
             if (result.status === 'IDLE' && deviceData.session_id && ownsLease && !newerState && !newerLeaseState) {
+                // H no lleva sessionId, pero el IDLE autenticado confirma que la
+                // sesión propia observada al emitirlo ya no está en ejecución.
+                if (leaseSession?.exists && !leaseSession.data().proof) {
+                    tx.update(leaseSession.ref, { status: 'IDLE', last_response_issued_ms: issuedAtMs });
+                }
                 tx.update(device.ref, { lease_until: 0, session_id: FieldValue.delete() });
             }
             return { status: result.status, session: result.sessionId, count: result.count === null ? 'unknown' : String(result.count), device_id: deviceId(), proof: terminal ? raw : null };
         });
     }
 
-    return { issue, verify };
+    async function getContext(uid, predioId, tropaId = null) {
+        const predio = documentId(predioId);
+        const tropa = tropaId == null ? null : documentId(tropaId);
+        return db.runTransaction(tx => loadContext(tx, uid, predio, tropa, 0));
+    }
+
+    async function activeSession(uid) {
+        return db.runTransaction(async tx => {
+            const session = await findActiveSession(tx, uid);
+            if (!session) return null;
+            const started = session.started_at;
+            return {
+                session_id: session.id,
+                status: session.status,
+                predio_id: session.predio_id ?? null,
+                tropa_id: session.tropa_id ?? null,
+                tropa_nombre: session.tropa_nombre ?? null,
+                tropa_tipo: session.tropa_tipo ?? null,
+                nombre_finca: session.nombre_finca ?? '',
+                nombre_predio: session.nombre_predio ?? '',
+                cantidad_esperada: session.cantidad_esperada ?? 0,
+                lugar_paso: session.lugar_paso ?? '',
+                started_at: started?.toDate ? started.toDate().toISOString()
+                    : started instanceof Date ? started.toISOString() : null,
+            };
+        });
+    }
+
+    return { issue, verify, getContext, activeSession };
 }
 
 module.exports = { createIotService };

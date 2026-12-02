@@ -49,9 +49,16 @@ app.*.map.json
 .agents/
 .github/
 .metadata
-firebase.json
 
 README.md
 run_usb.sh
 .vercel
 .env*
+
+# Se permiten solo plantillas con valores ficticios, nunca credenciales reales.
+!.env.example
+!.env.sample
+!.env.template
+!.env.*.example
+!.env.*.sample
+!.env.*.template

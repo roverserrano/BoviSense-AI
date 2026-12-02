@@ -6,6 +6,7 @@ import subprocess
 import argparse
 import fcntl
 import json
+import math
 import os
 import signal
 import tempfile
@@ -14,6 +15,10 @@ from pathlib import Path
 import spidev
 
 from secure_protocol import HEX_ID, STATES, SecureProtocol
+from trusted_clock import TrustedClock, ClockHandshake
+
+application_clock = TrustedClock()
+clock_handshake = None
 
 # =========================================================
 # CONFIGURACIÓN
@@ -641,7 +646,7 @@ class CountSessionController:
             return self.response_fields("ERROR", detail=runtime_error, session="none")
 
         session_id = session_id or self.new_session_id()
-        now = time.time()
+        now = application_clock.now()
         self.session = {
             "id": session_id,
             "status": "RUNNING",
@@ -671,6 +676,7 @@ class CountSessionController:
             self.session["log_offset"] = log_path.stat().st_size
 
             env = os.environ.copy()
+            env.update(application_clock.worker_environment())
             env.update(
                 {
                     "BOVISENSE_SESSION_ID": session_id,
@@ -931,31 +937,54 @@ class CountSessionController:
                 self.finish_session("missing_worker_result", status="ERROR")
 
     def read_worker_hooks(self):
-        if self.session is None:
+        if self.session is None or self.session.get("end_time"):
+            return
+        # Un final validado prevalece incluso sobre un status con fecha mayor.
+        self.read_worker_json(self.session.get("result_file"), final=True)
+        if self.session.get("worker_result_source") == "json":
             return
         self.read_worker_json(self.session.get("status_file"), final=False)
-        self.read_worker_json(self.session.get("result_file"), final=True)
+        if self.session.get("worker_status_json"):
+            return
         self.read_worker_log()
 
     def read_worker_json(self, path, final=False):
-        if not path:
-            return
+        if not path or self.session is None or self.session.get("end_time"):
+            return False
+        if not final and self.session.get("worker_result_source") == "json":
+            return False
         file_path = Path(path)
         if not file_path.exists():
-            return
+            return False
         try:
             data = json.loads(file_path.read_text(encoding="utf-8"))
         except Exception as exc:
             self.session["detail"] = f"invalid_worker_json:{exc}"
-            return
+            return False
 
         if not isinstance(data, dict) or data.get("session") != self.session["id"]:
             self.session["detail"] = "worker_session_mismatch"
-            return
+            return False
+
+        source = "final_json" if final else "status_json"
+        updated_at = data.get("updatedAt")
+        timestamps = self.session.setdefault("worker_json_updated_at", {})
+        previous_at = timestamps.get(source)
+        if updated_at is not None:
+            if (type(updated_at) not in (int, float) or updated_at < 0
+                    or (type(updated_at) is float and not math.isfinite(updated_at))):
+                self.session["detail"] = "invalid_worker_timestamp"
+                return False
+            if previous_at is not None and updated_at <= previous_at:
+                return False
+        elif previous_at is not None:
+            return False  # No perder el orden al reaparecer un snapshot sin fecha.
 
         count = self.valid_count(data.get("count"))
-        if count is not None and not self.session.get("end_time"):
-            self.session["count"] = count
+        if not final and count is None and data.get("status") != "error":
+            return False
+        if updated_at is not None:
+            timestamps[source] = updated_at
         detail = data.get("detail") or data.get("status")
         if detail:
             self.session["detail"] = str(detail)
@@ -965,12 +994,42 @@ class CountSessionController:
             frames = data.get("frames_processed")
             if status != "ERROR" and (type(frames) is not int or frames <= 0 or count is None):
                 status, reason, count = "ERROR", "invalid_worker_result", None
+            if status == "ERROR":
+                count = None
+            elif not self.apply_worker_count(count, source):
+                status, reason, count = "ERROR", "worker_count_regression", None
             self.session["worker_result"] = {"status": status, "reason": str(reason), "count": count}
-        elif data.get("status") == "error":
-            self.session["worker_error"] = str(data.get("detail") or "worker_error")
+            self.session["worker_result_source"] = "json"
+        else:
+            self.session["worker_status_json"] = True
+            # Un final heredado deja de ser evidencia al disponer de JSON.
+            if self.session.get("worker_result_source") == "log":
+                self.session.pop("worker_result", None)
+                self.session.pop("worker_result_source", None)
+            if count is not None:
+                self.apply_worker_count(count, source)
+            if data.get("status") == "error":
+                self.session["worker_error"] = str(data.get("detail") or "worker_error")
+        if self.session.get("count_diagnostic"):
+            self.session["detail"] = "worker_count_regression"
+        return True
+
+    def apply_worker_count(self, count, source):
+        previous = self.valid_count(self.session.get("count"))
+        if previous is not None and count < previous:
+            diagnostic = f"worker_count_regression:source={source},previous={previous},received={count}"
+            if self.session.get("count_diagnostic") != diagnostic:
+                self.log(f"Sesion {self.session_id()} {diagnostic}")
+            self.session["count_diagnostic"] = diagnostic
+            self.session["detail"] = "worker_count_regression"
+            return False
+        self.session["count"] = count
+        return True
 
     def read_worker_log(self):
-        if self.session is None:
+        if (self.session is None or self.session.get("end_time")
+                or self.session.get("worker_status_json")
+                or self.session.get("worker_result_source") == "json"):
             return
         log_path = Path(COUNT_LOG_PATH)
         if not log_path.exists():
@@ -987,24 +1046,35 @@ class CountSessionController:
         for line in lines:
             line = line.strip()
             if line.startswith("COUNT_UPDATE|"):
+                if self.session.get("worker_result"):
+                    continue
                 fields = self.parse_pipe_fields(line)
-                if "count" in fields:
-                    self.session["count"] = fields["count"]
+                count = self.valid_count(fields.get("count"))
+                if count is not None and self.apply_worker_count(count, "log"):
                     self.session["detail"] = "count_update"
             elif line.startswith("COUNT_FINAL|"):
                 if self.session.get("worker_result"):
-                    continue  # JSON validado es la fuente principal.
+                    continue  # Conservar el primer final; JSON se filtra arriba.
                 fields = self.parse_pipe_fields(line)
                 count = self.valid_count(fields.get("count"))
                 reason = fields.get("reason", "worker_final")
                 status = self.worker_final_status(fields.get("status"), reason)
-                if status != "ERROR" and (not str(fields.get("frames", "")).isdigit() or int(fields["frames"]) <= 0 or count is None):
+                frames = fields.get("frames", "")
+                valid_frames = frames.isascii() and frames.isdigit() and bool(frames.strip("0"))
+                if status != "ERROR" and (not valid_frames or count is None):
                     status, reason, count = "ERROR", "invalid_worker_result", None
+                if status == "ERROR":
+                    count = None
+                elif not self.apply_worker_count(count, "final_log"):
+                    status, reason, count = "ERROR", "worker_count_regression", None
                 self.session["worker_result"] = {"status": status, "reason": reason, "count": count}
+                self.session["worker_result_source"] = "log"
             elif line.startswith("WORKER_STATUS|"):
                 fields = self.parse_pipe_fields(line)
                 if "status" in fields:
                     self.session["detail"] = f"worker_{fields['status']}"
+        if self.session.get("count_diagnostic"):
+            self.session["detail"] = "worker_count_regression"
 
     def finish_session(self, reason, status="STOPPED", detail=""):
         if self.session is None:
@@ -1017,7 +1087,7 @@ class CountSessionController:
         if status == "ERROR":
             self.session["count"] = None
         self.session["status"] = status
-        self.session["end_time"] = time.time()
+        self.session["end_time"] = application_clock.now()
         self.session["reason"] = reason
         self.session["detail"] = detail or reason
         self.last_result = self.new_result(
@@ -1119,10 +1189,13 @@ class CountSessionController:
 
     @staticmethod
     def valid_count(value):
-        if type(value) is int and value >= 0:
+        # Mismo limite que R1; no convertir strings enormes ni digitos Unicode.
+        if type(value) is int and 0 <= value <= 1_000_000:
             return value
-        if isinstance(value, str) and value.isdigit():
-            return int(value)
+        if isinstance(value, str) and len(value) <= 7 and value.isascii() and value.isdigit():
+            parsed = int(value)
+            if parsed <= 1_000_000:
+                return parsed
         return None
 
     def build_shell_command(self):
@@ -1229,7 +1302,7 @@ class CountSessionController:
             "pid": pid,
             "elapsed": elapsed,
             "count": count,
-            "completed": int(completed or time.time()),
+            "completed": int(completed or application_clock.now()),
         }
 
     def is_worker_alive(self):
@@ -1240,7 +1313,7 @@ class CountSessionController:
             return 0
         if self.session.get("started_monotonic") is not None and not self.session.get("end_time"):
             return int(max(0, time.monotonic() - self.session["started_monotonic"]))
-        end_time = self.session.get("end_time") or time.time()
+        end_time = self.session.get("end_time") or application_clock.now()
         return int(max(0, end_time - self.session["start_time"]))
 
     def current_count(self):
@@ -1321,8 +1394,9 @@ secure_protocol = None
 
 
 def configure_secure_protocol():
-    global secure_protocol
-    secure_protocol = SecureProtocol()
+    global secure_protocol, clock_handshake
+    secure_protocol = SecureProtocol(clock=application_clock)
+    clock_handshake = ClockHandshake(secure_protocol.key, application_clock)
     print("[Seguridad] Protocolo C1/R1 autenticado activo.")
     print("[Seguridad] IOT_SHARED_SECRET cargado y replay protection persistente habilitado.")
 
@@ -1347,7 +1421,7 @@ def secure_completed(fields, status, count):
     text = str(value or "").strip()
     if text.isdigit() and int(text) > 0:
         return int(text)
-    return int(time.time())
+    return int(application_clock.now())
 
 
 def secure_status(fields):
@@ -1452,6 +1526,18 @@ def maybe_reply_to_command(rx, payload):
     heredado `BRIDGE`/`CMD:` de la etapa ESP8266).
     """
     frame = payload.strip()
+    if frame.startswith(("A1|", "F1|")):
+        if clock_handshake is None:
+            return
+        try:
+            count_controller.sync_worker_state()
+            response = clock_handshake.handle(frame, active=count_controller.is_worker_alive())
+            if response.startswith("K1|"):
+                print(f"[Hora] Sincronizacion autenticada: {response.split('|')[4]}; reloj de Linux sin modificar.")
+            send_response(rx, response, "hora autenticada")
+        except ValueError as exc:
+            print(f"[Hora] Intercambio rechazado: {exc}")
+        return
     if frame.startswith("C1|"):
         maybe_reply_to_secure_command(rx, frame)
         return

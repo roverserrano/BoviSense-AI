@@ -8,10 +8,21 @@ class IotBleProtocol {
   static const writeTimeout = Duration(seconds: 5);
   static const responseTimeout = Duration(seconds: 25);
 
-  static bool matchesReply(String frame, String? request, String? session) {
+  static bool matchesReply(
+    String frame,
+    String? request,
+    String? session, {
+    String expectedKind = 'R1',
+  }) {
     if (request == null || session == null) return false;
     final fields = frame.split('|');
-    if (fields.length == 8 && fields[0] == 'R1') {
+    if (expectedKind != 'R1' &&
+        fields[0] == expectedKind &&
+        ((expectedKind == 'B1' && fields.length == 5) ||
+            (expectedKind == 'K1' && fields.length == 7))) {
+      return fields[1] == request;
+    }
+    if (expectedKind == 'R1' && fields.length == 8 && fields[0] == 'R1') {
       return fields[1] == request && fields[2] == session;
     }
     return fields.length == 4 &&

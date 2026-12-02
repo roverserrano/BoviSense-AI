@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10382e">
+  <meta name="description" content="Conoce BoviSense: conteo visual de bovinos con dron y Jetson Orin Nano, gestión de predios, inventario, movimientos y alertas desde una app Android.">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="es_BO">
+  <meta property="og:title" content="BoviSense — Otra perspectiva para tu ganadería">
+  <meta property="og:description" content="Del conteo en campo a las decisiones en tu finca. Visión artificial, equipo conectado y gestión ganadera en una sola experiencia.">
+  <meta property="og:image" content="assets/images/drone-campo.webp">
+  <title>BoviSense — Otra perspectiva para tu ganadería</title>
+  <link rel="icon" href="assets/images/bovisense-logo.webp" type="image/webp">
+  <link rel="preload" href="assets/fonts/caladea-regular.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/ubuntu-regular.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="styles.css">
+  <script src="script.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#contenido">Saltar al contenido</a>
+  <svg class="icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h15m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="i-scan" viewBox="0 0 24 24"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5M7 12h10M12 7v10"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8l10-5Zm-9 9 9 5 9-5M3 17l9 5 9-5"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6m3-3v6l4 2"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6l8-3Z"/><path d="m8 12 3 3 5-6"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2A19.79 19.79 0 0 1 11.19 19a19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-2.91-8.67A2 2 0 0 1 4.27 2h3a2 2 0 0 1 2 1.72c.12.96.35 1.9.69 2.79a2 2 0 0 1-.45 2.11L8.24 9.89a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.89.34 1.83.57 2.79.69A2 2 0 0 1 22 16.92Z"/></symbol>
+    <symbol id="i-message" viewBox="0 0 24 24"><path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5Z"/><path d="M8 11h8m-8 3h5"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-leaf" viewBox="0 0 24 24"><path d="M20 4C10 2 3 5 4 13c1 7 12 10 16-9ZM4 20 16 8"/></symbol>
+  </defs></svg>
+
+  <header class="site-header" id="inicio">
+    <div class="container nav-wrap">
+      <a class="brand" href="#inicio" aria-label="BoviSense, inicio"><img src="assets/images/bovisense-logo.webp" alt="" width="46" height="46"><span>BoviSense<span class="brand-dot">.</span></span></a>
+      <button class="menu-toggle" aria-label="Abrir menú" aria-expanded="false" aria-controls="navegacion" hidden><span></span><span></span></button>
+      <nav class="main-nav" id="navegacion" aria-label="Navegación principal">
+        <a href="#solucion">La solución</a><a href="#equipo">El equipo</a><a href="#plataforma">La plataforma</a><a href="#preguntas">Preguntas</a>
+        <a class="button button-small button-cream nav-cta" href="#contacto">Hablemos de tu finca <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="contenido">
+    <section class="hero" aria-labelledby="hero-title">
+      <img class="hero-image" src="assets/images/drone-campo.webp" srcset="assets/images/drone-campo-800.webp 800w, assets/images/drone-campo.webp 1536w" sizes="100vw" alt="Visualización conceptual de un cuadricóptero con cámara y módulo Jetson sobre una finca ganadera" width="1536" height="1024" fetchpriority="high">
+      <div class="hero-shade"></div>
+      <div class="container hero-content">
+        <h1 id="hero-title">Tu ganado,<br>bajo una nueva<br><em>perspectiva.</em></h1>
+        <p>Conecta lo que ocurre en el campo con lo que sabes de tu finca. Conteo visual asistido y gestión ganadera, en una sola experiencia.</p>
+        <div class="hero-actions"><a class="button button-gold" href="#contacto">Conocer BoviSense <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a><a class="text-link light-link" href="#demostracion">Explorar una demostración <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></div>
+        <div class="hero-note"><span class="status-dot"></span> Tecnología pensada para el trabajo de campo</div>
+      </div>
+      <div class="container hero-bottom"><span>Del potrero a una decisión informada.</span><span>Imagen conceptual del sistema</span></div>
+    </section>
+
+    <div class="technology-strip" aria-label="Tecnologías del sistema"><div class="container technology-inner"><span>Un sistema.<br><strong>Todo conectado.</strong></span><span>Visión artificial</span><span>NVIDIA Jetson</span><span>Bluetooth + LoRa</span><span>App Android</span></div></div>
+
+    <section class="section solution" id="solucion" aria-labelledby="solution-title">
+      <div class="container solution-layout">
+        <div class="section-intro"><h2 id="solution-title">Conocer tu ganado<br>es cuidar tu <em>negocio.</em></h2><p>Un número aislado dice poco. BoviSense relaciona cada conteo con su predio, su tropa y sus existencias para que puedas interpretar el resultado.</p><a class="text-link" href="#funcionamiento">Así funciona el sistema <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></div>
+        <div class="benefit-list">
+          <article><svg class="icon benefit-icon" aria-hidden="true"><use href="#i-scan"/></svg><div><h3>Observa desde otra perspectiva</h3><p>La cámara captura la escena y la Jetson procesa la detección y el seguimiento de bovinos a bordo.</p></div></article>
+          <article><svg class="icon benefit-icon" aria-hidden="true"><use href="#i-layers"/></svg><div><h3>Contrasta antes de decidir</h3><p>Compara la cantidad detectada con la declarada. Identifica faltantes o excedentes que merecen una revisión.</p></div></article>
+          <article><svg class="icon benefit-icon" aria-hidden="true"><use href="#i-history"/></svg><div><h3>Conserva el contexto</h3><p>Consulta sesiones anteriores, alertas y movimientos. Cada resultado mantiene la información de su momento.</p></div></article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section equipment" id="equipo" aria-labelledby="equipment-title">
+      <div class="container">
+        <div class="section-heading"><h2 id="equipment-title">Tecnología en el aire.<br><em>Control en tus manos.</em></h2><p>Un conjunto que conecta la observación aérea, el procesamiento local y la operación desde tu teléfono.</p></div>
+        <div class="equipment-layout">
+          <figure class="equipment-image"><img src="assets/images/equipo-bovisense.webp" srcset="assets/images/equipo-bovisense-800.webp 800w, assets/images/equipo-bovisense.webp 1536w" sizes="(max-width: 900px) 100vw, 60vw" alt="Configuración conceptual: cuadricóptero, placa Jetson con disipador, radiocontrol, cámara y puente de comunicación" width="1536" height="1024" loading="lazy"><figcaption><svg class="icon" aria-hidden="true"><use href="#i-scan"/></svg> Visualización conceptual · La configuración final se define para cada ensayo.</figcaption></figure>
+          <div class="equipment-list">
+            <details name="hardware" open><summary><span class="component-number">01</span><span>Cuadricóptero + radiocontrol</span><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><div class="detail-copy"><p>Plataforma aérea de cuatro rotores para llevar la cámara y el módulo de procesamiento. El operador pilota con un radiocontrol independiente.</p><span>El vuelo permanece bajo supervisión del operador.</span></div></details>
+            <details name="hardware"><summary><span class="component-number">02</span><span>Jetson Orin Nano</span><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><div class="detail-copy"><p>Ejecuta el modelo de visión con TensorRT y el seguimiento de objetos. Procesa el video localmente y entrega el avance y el resultado de la sesión.</p><span>El rendimiento se evalúa con el modelo y el equipo instalados.</span></div></details>
+            <details name="hardware"><summary><span class="component-number">03</span><span>Cámara CSI · IMX219</span><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><div class="detail-copy"><p>Captura el video que alimenta al detector. El recorrido, la iluminación, la altura y las oclusiones influyen en lo que el sistema puede observar.</p><span>La cámara mira al campo; el modelo interpreta las imágenes.</span></div></details>
+            <details name="hardware"><summary><span class="component-number">04</span><span>Puente ESP32 + LoRa</span><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><div class="detail-copy"><p>El teléfono se conecta al puente por Bluetooth. El enlace LoRa transporta órdenes de conteo y respuestas entre el puente y la Jetson.</p><span>Este enlace transmite comandos y resultados, no video en directo.</span></div></details>
+            <details name="hardware"><summary><span class="component-number">05</span><span>Aplicación Android</span><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><div class="detail-copy"><p>Permite seleccionar el alcance, verificar la conexión, iniciar y detener el conteo, guardar el resultado y consultar la información de la finca.</p><span>Las operaciones del servidor requieren conexión a Internet.</span></div></details>
+          </div>
+        </div>
+        <div class="connection-path" aria-label="Ruta de comunicación"><span>Tu Android</span><span class="path-label">Bluetooth ↔</span><span>Puente ESP32</span><span class="path-label">LoRa ↔</span><span>Jetson + cámara</span><span class="connection-note">Radiocontrol: operación independiente del vuelo</span></div>
+      </div>
+    </section>
+
+    <section class="section workflow" id="funcionamiento" aria-labelledby="workflow-title"><div class="container">
+      <div class="section-heading"><h2 id="workflow-title">Del recorrido al resultado,<br><em>paso a paso.</em></h2><p>La app guía la sesión. Tú eliges qué contar y cuándo confirmar el resultado.</p></div>
+      <ol class="steps">
+        <li><span class="step-number">01</span><h3>Define el alcance</h3><p>Selecciona el predio y una tropa, o todo el ganado presente. El sistema consulta la cantidad declarada.</p></li>
+        <li><span class="step-number">02</span><h3>Conecta e inicia</h3><p>Verifica el estado del equipo desde la app. El operador realiza el recorrido con el dron.</p></li>
+        <li><span class="step-number">03</span><h3>Detén y contrasta</h3><p>Cierra la sesión y revisa la cantidad detectada frente a la esperada y sus diferencias.</p></li>
+        <li><span class="step-number">04</span><h3>Guarda y da seguimiento</h3><p>Conserva el resultado final en el historial y revisa las alertas que requieren atención.</p></li>
+      </ol>
+      <p class="workflow-note"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg> Guardar un conteo no modifica automáticamente tu inventario declarado.</p>
+    </div></section>
+
+    <section class="section demo" id="demostracion" aria-labelledby="demo-title"><div class="container demo-layout">
+      <div class="section-intro"><h2 id="demo-title">El valor está en<br><em>la diferencia.</em></h2><p>Si tu registro dice una cosa y el conteo muestra otra, tienes un punto concreto para revisar.</p><p>Explora tres resultados de ejemplo. En la aplicación, las diferencias generan alertas que puedes consultar y marcar como leídas.</p><div class="demo-selector"><label for="scenario">Explorar resultado</label><select id="scenario"><option value="faltante">Con faltante</option><option value="coincide">Sin diferencia</option><option value="excedente">Con excedente</option></select></div><p class="small-note">Simulación ilustrativa. No está conectada a un dron ni representa una medición real.</p></div>
+      <div class="result-preview" aria-label="Ejemplo interactivo de resultado de conteo"><div class="preview-top"><span class="mini-brand">BoviSense<span>.</span></span><span class="example-tag">Datos de ejemplo</span></div><div class="result-body"><div class="result-location"><svg class="icon" aria-hidden="true"><use href="#i-leaf"/></svg><span>Finca El Palmar <span>Potrero Norte · Todo el predio</span></span></div><div class="session-label"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> Sesión finalizada · ejemplo</div><div class="count-comparison"><div><span>Cantidad declarada</span><strong>120</strong><small>cabezas</small></div><div><span>Cantidad detectada</span><strong id="detected-count">117</strong><small>cabezas</small></div></div><div class="difference-state is-warning" id="difference-state" role="status" aria-live="polite" aria-atomic="true"><span class="difference-symbol" id="difference-symbol" aria-hidden="true">!</span><div><strong id="difference-title">3 bovinos menos de lo esperado</strong><p id="difference-description">Revisa el predio y las condiciones del conteo antes de ajustar tus existencias.</p></div></div><div class="result-footer"><svg class="icon" aria-hidden="true"><use href="#i-history"/></svg> El inventario declarado se conserva en 120 cabezas.</div></div></div>
+    </div></section>
+
+    <section class="section platform" id="plataforma" aria-labelledby="platform-title"><div class="container platform-layout">
+      <div class="app-stage"><div class="phone-frame"><div class="phone-camera"></div><img id="app-screen" src="assets/images/app-predios.webp" alt="Captura de prueba de la app Android: predios de una finca con existencias declaradas" width="412" height="1040" loading="lazy"></div><div class="app-screen-controls" role="group" aria-label="Ver capturas de la aplicación"><button class="screen-button active" data-screen="predios" aria-pressed="true">Predios</button><button class="screen-button" data-screen="conteo" aria-pressed="false">Conteo</button><button class="screen-button" data-screen="movimientos" aria-pressed="false">Movimientos</button></div><p class="small-note">Capturas de prueba de la aplicación Android.<br>Los nombres y cantidades son ilustrativos.</p></div>
+      <div class="platform-copy"><h2 id="platform-title">Tu finca tiene historia.<br><em>Tenla a mano.</em></h2><p>El conteo es una parte del trabajo. BoviSense también reúne la información con la que organizas el día a día.</p><div class="platform-features"><article><h3>Una finca, varios predios</h3><p>Organiza predios de rotación, engorda o uso mixto, con su ubicación, superficie y fotografías opcionales.</p></article><article><h3>Tropas e inventario declarado</h3><p>Distribuye existencias por tropa y predio. Distingue ganado general y de engorda y consulta los saldos.</p></article><article><h3>Movimientos con contexto</h3><p>Registra compras, ventas, nacimientos, bajas y traslados. Los traslados conservan el total de la finca.</p></article><article><h3>Historial, alertas y reportes</h3><p>Revisa conteos por sesión y exporta comprobantes PDF informativos con el contexto del resultado.</p></article></div><div class="access-note"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><p><strong>Acceso según el rol.</strong> Cuentas de ganadero y administración de usuarios, con autenticación y control de estado.</p></div></div>
+    </div></section>
+
+    <section class="section faq" id="preguntas" aria-labelledby="faq-title"><div class="container faq-layout"><div><h2 id="faq-title">Hablemos claro<br>sobre <em>BoviSense.</em></h2><p>Lo que necesitas saber antes de explorar el sistema en tu operación.</p></div><div class="faq-list">
+      <details><summary>¿El sistema identifica a cada animal?<svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><p>No ofrece identificación biológica individual. El modelo detecta bovinos y el seguimiento busca mantener su identidad visual durante la sesión. Las reapariciones, oclusiones y el movimiento de cámara pueden afectar el conteo.</p></details>
+      <details><summary>¿Puedo usarlo sin Internet?<svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><p>La Jetson procesa el video localmente y el enlace Bluetooth/LoRa transporta comandos y resultados. La app necesita Internet para autorizar operaciones con el servidor y guardar o consultar información. Esta versión no tiene un modo sin conexión completo.</p></details>
+      <details><summary>¿El dron vuela solo?<svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><p>El proyecto implementa el flujo de conteo, no un sistema de vuelo autónomo. El piloto opera el cuadricóptero con su radiocontrol. Las órdenes de iniciar y detener el conteo se gestionan por separado desde la app.</p></details>
+      <details><summary>¿Qué precisión, alcance y autonomía ofrece?<svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><p>El proyecto no acredita cifras comerciales de precisión, alcance de radio o autonomía de vuelo. Deben evaluarse con el equipo, el modelo y las condiciones de tu finca. La altura, la iluminación, las oclusiones y el recorrido influyen en el resultado.</p></details>
+      <details><summary>¿Un conteo cambia mis existencias?<svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><p>No. El sistema compara lo detectado con lo declarado y conserva ambos valores. Una corrección de inventario requiere una acción explícita del usuario; así puedes revisar una diferencia antes de modificar tus registros.</p></details>
+      <details><summary>¿Los reportes tienen carácter oficial?<svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><p>Los PDF son comprobantes informativos del conteo y su contexto. No certifican identidad animal, ausencia de duplicados ni un inventario oficial.</p></details>
+      <details><summary>¿Cómo se define una implementación y su costo?<svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></summary><p>La propuesta debe partir de tus predios, conectividad, equipo disponible y objetivos. El siguiente paso es coordinar una demostración y evaluar el alcance y costo de un piloto según esas condiciones.</p></details>
+    </div></div></section>
+
+    <section class="section contact" id="contacto" aria-labelledby="contact-title"><div class="container contact-layout"><div class="contact-copy"><h2 id="contact-title">La próxima perspectiva<br>puede ser <em>la de tu finca.</em></h2><p>Cuéntanos cómo trabajas y qué te gustaría mejorar. Empecemos por una demostración y una evaluación de tu operación.</p><ul class="contact-benefits"><li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> Revisar el flujo de conteo y gestión</li><li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> Identificar condiciones de conectividad y equipo</li><li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg> Definir qué validar en una prueba de campo</li></ul><p class="contact-note" id="contact-explanation">Contáctanos directamente por teléfono o WhatsApp para conversar sobre tu finca y coordinar una demostración.</p></div>
+      <div class="contact-card" aria-labelledby="contact-card-title">
+        <div class="contact-card-icon"><svg class="icon" aria-hidden="true"><use href="#i-message"/></svg></div>
+        <h3 id="contact-card-title">Conversemos sobre tu operación</h3>
+        <p>Conoce el sistema, resuelve tus dudas y exploremos cómo aplicarlo en tu finca.</p>
+      </br>
+        <div class="contact-actions">
+          <a class="button button-green" id="whatsapp-contact" href="https://wa.me/59171338567?text=Hola%2C%20me%20interesa%20conocer%20BoviSense%20y%20coordinar%20una%20demostraci%C3%B3n%20para%20mi%20finca." target="_blank" rel="noopener noreferrer"><svg class="icon" aria-hidden="true"><use href="#i-message"/></svg> Escribir por WhatsApp <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+          <a class="text-link" href="tel:+59171338567"><svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg> Llamar al equipo</a>
+        </div>
+        <p class="contact-card-note">WhatsApp se abrirá con un mensaje preparado. Puedes revisarlo antes de enviarlo.</p>
+      </div>
+    </div></section>
+  </main>
+
+  <footer class="site-footer"><div class="container footer-main"><a class="brand" href="#inicio"><img src="assets/images/bovisense-logo.webp" alt="" width="42" height="42"><span>BoviSense<span class="brand-dot">.</span></span></a><p>Más perspectiva para el campo.<br>Más contexto para tus decisiones.</p><a class="text-link light-link" href="#inicio">Volver arriba <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></div><div class="container footer-bottom"><span>© <span id="year">2026</span> BoviSense · Tecnología para la gestión ganadera.</span><span>Prototipo en desarrollo · Imágenes del equipo generadas con IA.</span></div></footer>
+</body>
+</html>

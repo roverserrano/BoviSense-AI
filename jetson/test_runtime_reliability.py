@@ -355,7 +355,221 @@ class ReceiverReliabilityTests(unittest.TestCase):
             self.controller.read_worker_json(path, final=final)
 
     def valid_final(self, **changes):
-        return dict(session=SESSION, status="finished", reason="signal", count=7, frames_processed=5, **changes)
+        return dict(dict(session=SESSION, status="finished", reason="signal", count=7, frames_processed=5), **changes)
+
+    def hook_files(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        status, final, log = (root / name for name in ("status.json", "result.json", "worker.log"))
+        self.controller.session.update(status_file=str(status), result_file=str(final), log_offset=0)
+        self.enterContext(patch.object(RX, "COUNT_LOG_PATH", str(log)))
+        return status, final, log
+
+    def test_status_json_overrides_stale_and_larger_log_updates(self):
+        status, _, log = self.hook_files()
+        status.write_text(json.dumps(dict(session=SESSION, count=12, status="running", updatedAt=200)))
+        log.write_text("COUNT_UPDATE|count=8\nCOUNT_UPDATE|count=99\nWORKER_STATUS|status=starting\n")
+        self.controller.read_worker_hooks()
+        self.assertEqual(self.controller.session["count"], 12)
+        self.assertEqual(self.controller.session["detail"], "running")
+        self.assertNotIn("count_diagnostic", self.controller.session)
+        # La autoridad JSON persiste aunque desaparezca o se corrompa el archivo.
+        status.write_text("{")
+        self.controller.read_worker_hooks()
+        status.unlink()
+        self.controller.read_worker_hooks()
+        self.assertEqual(self.controller.session["count"], 12)
+
+    def test_older_status_timestamp_cannot_change_count_detail_or_error(self):
+        status, _, log = self.hook_files()
+        status.write_text(json.dumps(dict(session=SESSION, count=12, status="running", updatedAt=200)))
+        self.controller.read_worker_hooks()
+        log.write_text("COUNT_UPDATE|count=99\n")
+        for changes in ({"updatedAt": 100, "count": 15}, {"updatedAt": 100, "count": 2},
+                        {"updatedAt": 200, "count": 3}, {"count": 4}):
+            with self.subTest(changes=changes):
+                status.write_text(json.dumps(dict(session=SESSION, status="error", detail="stale", **changes)))
+                self.controller.read_worker_hooks()
+                self.assertEqual(self.controller.session["count"], 12)
+                self.assertEqual(self.controller.session["detail"], "running")
+                self.assertNotIn("worker_error", self.controller.session)
+                self.assertNotIn("count_diagnostic", self.controller.session)
+
+    def test_newer_status_regression_is_explicit_and_count_stays_monotonic(self):
+        status, _, _ = self.hook_files()
+        for count, timestamp in ((12, 200), (4, 201)):
+            status.write_text(json.dumps(dict(session=SESSION, count=count, status="running", updatedAt=timestamp)))
+            self.controller.read_worker_hooks()
+        self.assertEqual(self.controller.session["count"], 12)
+        self.assertEqual(self.controller.session["detail"], "worker_count_regression")
+        self.assertEqual(self.controller.session["count_diagnostic"],
+                         "worker_count_regression:source=status_json,previous=12,received=4")
+        # Recuperar el acumulado no borra la evidencia de la regresion.
+        status.write_text(json.dumps(dict(session=SESSION, count=13, status="running", updatedAt=202)))
+        self.controller.read_worker_hooks()
+        self.assertEqual(self.controller.session["count"], 13)
+        self.assertIn("count_diagnostic", self.controller.session)
+
+    def test_invalid_status_timestamps_do_not_claim_json_authority(self):
+        status, _, log = self.hook_files()
+        log.write_text("COUNT_UPDATE|count=12\n")
+        for timestamp in (True, -1, "200", float("nan"), float("inf")):
+            with self.subTest(timestamp=timestamp):
+                status.write_text(json.dumps(dict(session=SESSION, count=99, updatedAt=timestamp)))
+                self.controller.session["log_offset"] = 0
+                self.controller.read_worker_hooks()
+                self.assertEqual(self.controller.session["count"], 12)
+                self.assertNotIn("worker_status_json", self.controller.session)
+
+    def test_new_session_starts_at_zero_without_previous_session_ordering(self):
+        self.publish(dict(session=SESSION, count=12, updatedAt=200), final=False)
+        self.controller.session = dict(id=OTHER, status="RUNNING", count=None)
+        self.publish(dict(session=OTHER, count=0, updatedAt=100), final=False)
+        self.assertEqual(self.controller.session["count"], 0)
+        self.assertNotIn("count_diagnostic", self.controller.session)
+
+    def test_final_json_beats_status_and_logs_and_survives_missing_file(self):
+        status, final, log = self.hook_files()
+        status.write_text(json.dumps(dict(session=SESSION, count=99, status="error", updatedAt=300)))
+        final.write_text(json.dumps(self.valid_final(count=15, updatedAt=200)))
+        log.write_text("COUNT_UPDATE|count=100\nCOUNT_FINAL|count=101|frames=5|reason=signal|status=finished\n")
+        self.controller.read_worker_hooks()
+        self.assertEqual(self.controller.session["count"], 15)
+        self.assertEqual(self.controller.session["worker_result"],
+                         dict(status="STOPPED", reason="signal", count=15))
+        self.assertNotIn("worker_error", self.controller.session)
+        final.unlink()
+        self.controller.process = Mock()
+        self.controller.process.poll.return_value = 0
+        self.controller.sync_worker_state()
+        self.assertEqual(self.controller.last_result["count"], 15)
+        self.assertEqual(self.controller.last_result["status"], "STOPPED")
+
+    def test_old_final_json_cannot_replace_newer_final_result(self):
+        _, final, _ = self.hook_files()
+        for count, timestamp in ((15, 200), (12, 100), (99, 100)):
+            final.write_text(json.dumps(self.valid_final(count=count, updatedAt=timestamp)))
+            self.controller.read_worker_hooks()
+        self.assertEqual(self.controller.session["count"], 15)
+        self.assertEqual(self.controller.session["worker_result"]["count"], 15)
+        self.assertNotIn("count_diagnostic", self.controller.session)
+
+    def test_regressing_final_json_is_error_instead_of_clamped_success(self):
+        status, final, _ = self.hook_files()
+        status.write_text(json.dumps(dict(session=SESSION, count=12, status="running", updatedAt=200)))
+        self.controller.read_worker_hooks()
+        final.write_text(json.dumps(self.valid_final(count=4, updatedAt=201)))
+        self.controller.read_worker_hooks()
+        self.assertEqual(self.controller.session["count"], 12)
+        self.assertEqual(self.controller.session["worker_result"],
+                         dict(status="ERROR", reason="worker_count_regression", count=None))
+        self.assertIn("previous=12,received=4", self.controller.session["count_diagnostic"])
+        self.controller.process = Mock()
+        self.controller.process.poll.return_value = 0
+        self.controller.sync_worker_state()
+        self.assertEqual(self.controller.last_result["status"], "ERROR")
+        self.assertIsNone(self.controller.last_result["count"])
+
+    def test_status_json_prevents_legacy_final_from_finishing_session(self):
+        status, _, log = self.hook_files()
+        status.write_text(json.dumps(dict(session=SESSION, count=12, status="running")))
+        log.write_text("COUNT_FINAL|count=99|frames=5|reason=signal|status=finished\n")
+        self.controller.read_worker_hooks()
+        self.assertNotIn("worker_result", self.controller.session)
+        self.controller.process = Mock()
+        self.controller.process.poll.return_value = 0
+        self.controller.sync_worker_state()
+        self.assertEqual(self.controller.last_result["reason"], "missing_worker_result")
+
+    def test_unusable_json_allows_bounded_legacy_log_fallback(self):
+        status, final, log = self.hook_files()
+        final.write_text(json.dumps(self.valid_final(session=OTHER)))
+        log.write_text("COUNT_UPDATE|count=12\n")
+        for payload in ("{", "[]", json.dumps(dict(session=OTHER, count=99)),
+                        json.dumps(dict(session=SESSION, count="unknown")),
+                        json.dumps(dict(session=SESSION, count=99, updatedAt="yesterday"))):
+            with self.subTest(payload=payload):
+                status.write_text(payload)
+                self.controller.session["log_offset"] = 0
+                self.controller.read_worker_hooks()
+                self.assertEqual(self.controller.session["count"], 12)
+                self.assertNotIn("worker_status_json", self.controller.session)
+                self.assertNotIn("worker_result", self.controller.session)
+
+    def test_invalid_log_counts_are_ignored_without_crashing(self):
+        _, _, log = self.hook_files()
+        for value in ("unknown", "-1", "1.5", "True", "nan", "inf", "1000001", "9" * 5000, "²", "１２"):
+            with self.subTest(value=value):
+                log.write_text(f"COUNT_UPDATE|count={value}\n")
+                self.controller.session["log_offset"] = 0
+                self.controller.read_worker_hooks()
+                self.assertEqual(self.controller.session["count"], 7)
+        for value in (False, True, -1, 1.5, 1_000_001, None):
+            self.assertIsNone(self.controller.valid_count(value))
+        for value in ("0", "1000000"):
+            self.controller.session["count"] = None
+            log.write_text(f"COUNT_UPDATE|count={value}\n")
+            self.controller.session["log_offset"] = 0
+            self.controller.read_worker_hooks()
+            self.assertEqual(self.controller.session["count"], int(value))
+            self.assertIs(type(self.controller.session["count"]), int)
+
+    def test_log_regression_is_diagnosed_and_final_is_terminal_for_logs(self):
+        _, _, log = self.hook_files()
+        log.write_text("COUNT_UPDATE|count=12\nCOUNT_UPDATE|count=4\n"
+                       "COUNT_FINAL|count=15|frames=5|reason=signal|status=finished\nCOUNT_UPDATE|count=99\n")
+        self.controller.read_worker_hooks()
+        self.assertEqual(self.controller.session["count"], 15)
+        self.assertEqual(self.controller.session["worker_result"]["count"], 15)
+        self.assertEqual(self.controller.session["detail"], "worker_count_regression")
+        self.assertIn("source=log,previous=12,received=4", self.controller.session["count_diagnostic"])
+
+    def test_invalid_or_regressing_legacy_final_cannot_succeed(self):
+        _, _, log = self.hook_files()
+        for count in ("1000001", "unknown", "²", "9" * 5000, "4"):
+            with self.subTest(count=count):
+                self.controller.session.pop("worker_result", None)
+                self.controller.session["log_offset"] = 0
+                log.write_text(f"COUNT_FINAL|count={count}|frames=5|reason=signal|status=finished\n")
+                self.controller.read_worker_hooks()
+                self.assertEqual(self.controller.session["worker_result"]["status"], "ERROR")
+                self.assertIsNone(self.controller.session["worker_result"]["count"])
+
+    def test_invalid_legacy_final_frame_metadata_cannot_succeed(self):
+        _, _, log = self.hook_files()
+        for frames in ("0", "unknown", "-1", "²", "１２"):
+            with self.subTest(frames=frames):
+                self.controller.session.pop("worker_result", None)
+                self.controller.session["log_offset"] = 0
+                log.write_text(f"COUNT_FINAL|count=12|frames={frames}|reason=signal|status=finished\n")
+                self.controller.read_worker_hooks()
+                self.assertEqual(self.controller.session["worker_result"]["reason"], "invalid_worker_result")
+
+    def test_invalid_final_json_remains_error_despite_successful_logs(self):
+        _, final, log = self.hook_files()
+        final.write_text(json.dumps(self.valid_final(count=99, frames_processed=0)))
+        log.write_text("COUNT_FINAL|count=99|frames=5|reason=signal|status=finished\n")
+        self.controller.read_worker_hooks()
+        self.assertEqual(self.controller.session["count"], 7)
+        self.assertEqual(self.controller.session["worker_result"],
+                         dict(status="ERROR", reason="invalid_worker_result", count=None))
+
+    def test_json_supersedes_previously_accepted_log_final(self):
+        status, _, log = self.hook_files()
+        log.write_text("COUNT_FINAL|count=12|frames=5|reason=signal|status=finished\n")
+        self.controller.read_worker_hooks()
+        self.assertEqual(self.controller.session["worker_result_source"], "log")
+        status.write_text(json.dumps(dict(session=SESSION, count=15, status="running")))
+        self.controller.read_worker_hooks()
+        self.assertEqual(self.controller.session["count"], 15)
+        self.assertNotIn("worker_result", self.controller.session)
+
+    def test_no_hook_data_keeps_count_unknown(self):
+        self.hook_files()
+        self.controller.session["count"] = None
+        self.controller.read_worker_hooks()
+        self.assertIsNone(self.controller.session["count"])
+        self.assertNotIn("worker_result", self.controller.session)
+        self.assertEqual(self.controller.response_fields("RUNNING")["count"], "unknown")
 
     def test_final_result_waits_for_process_exit_and_persistence(self):
         self.controller.process = Mock()

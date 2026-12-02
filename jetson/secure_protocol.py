@@ -38,12 +38,12 @@ def parse_command(frame, key, now=None):
         raise ValueError("invalid session")
     if not expires.isascii() or not expires.isdigit() or len(expires) > 11:
         raise ValueError("invalid expiry")
-    now = int(time.time()) if now is None else now
-    if not now - 5 <= int(expires) <= now + 65:
-        raise ValueError("expired command or unsynchronized clock")
     expected = sign("|".join(parts[:-1]), key)
     if not hmac.compare_digest(expected, signature):
         raise ValueError("invalid signature")
+    now = int(time.time()) if now is None else now
+    if not now - 5 <= int(expires) <= now + 65:
+        raise ValueError("expired command or unsynchronized clock")
     return request_id, int(expires), command, session
 
 
@@ -53,13 +53,18 @@ def response_frame(request_id, session, status, count, completed_at, key, now=No
     count_text = str(count) if type(count) is int and 0 <= count <= 1000000 else "-"
     completed = str(int(completed_at)) if completed_at and status in {"RESULT", "STOPPED"} else "-"
     timestamp = int(time.time()) if now is None else now
+    # Resynchronizing an idle clock can move it back within the error bound.
+    # Preserve the final date and never announce it before its completion.
+    if completed != "-":
+        timestamp = max(timestamp, int(completed))
     payload = f"R1|{request_id}|{session}|{status}|{count_text}|{timestamp}|{completed}"
     return payload + "|" + sign(payload, key)
 
 
 class SecureProtocol:
-    def __init__(self, key=None, path=None):
+    def __init__(self, key=None, path=None, clock=None):
         self.key = load_key() if key is None else key
+        self.clock = clock
         state_dir = Path(os.environ.get("BOVISENSE_STATE_DIR", "~/.local/state/bovisense")).expanduser()
         path = Path(path or state_dir / "protocol.sqlite3")
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -71,6 +76,8 @@ class SecureProtocol:
         self.db.commit()
 
     def handle(self, frame, execute, now=None):
+        if now is None and self.clock is not None:
+            now = int(self.clock.now())
         request_id, expires, command, session = parse_command(frame, self.key, now)
         current = int(time.time()) if now is None else now
         with self.db:
@@ -89,7 +96,8 @@ class SecureProtocol:
             print(f"[Seguro] Fallo al ejecutar cmd={command} id={request_id[:8]}: {type(exc).__name__}: {exc}")
             traceback.print_exc()
             fields = {"status": "ERROR"}
-        response = response_frame(request_id, session, fields.get("status", "ERROR"), fields.get("count"), fields.get("completed"), self.key, now)
+        responded_at = int(self.clock.now()) if self.clock is not None else now
+        response = response_frame(request_id, session, fields.get("status", "ERROR"), fields.get("count"), fields.get("completed"), self.key, responded_at)
         with self.db:
             self.db.execute("UPDATE requests SET response=? WHERE id=?", (response, request_id))
         return response

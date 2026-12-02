@@ -8,7 +8,83 @@ Nota: el proyecto todavía no publica versiones etiquetadas (`git tag` está
 vacío). Las entradas se agrupan por fecha y citan el commit final del bloque,
 en la rama `dev`. Las fechas están en formato ISO.
 
-## [No publicado] — cambios locales al 2026-10-31
+## [No publicado] — cambios locales al 2026-11-05
+
+### Finca, predios, tropas y conteos
+
+- Conteo activo con acumulado provisional: ausencia de dato distinta de cero,
+  última consulta válida y advertencia de actualizaciones inconsistentes.
+  «Finalizar conteo» queda visible sobre la navegación, requiere confirmación
+  y recupera una finalización sin respuesta antes de permitir cambiar de predio.
+  La consulta manual aparece como recuperación; se conserva el sondeo automático,
+  incluido BUSY, y se agrupan consultas duplicadas.
+- Salida de predio espera el cierre de BLE, invalida comandos pendientes y libera
+  suscripciones. Una desconexión inesperada conserva la sesión para recuperarla.
+- Jetson prioriza el JSON validado del worker frente a logs heredados y ordena
+  snapshots por fecha. Una regresión del acumulado deja un diagnóstico explícito;
+  un resultado final regresivo se rechaza como error.
+
+- Mi finca cambia las pestañas superiores por la barra inferior compartida:
+  Predios, Tropas y Movimientos. El acceso al historial general se mueve al
+  final del historial del predio, fuera de los controles fijos.
+
+- Navegación del ganadero: búsqueda de predios por nombre/localidad, apertura
+  desde la tarjeta y posiciones de desplazamiento independientes por sección.
+  Encabezado con sección y predio activo; regreso a Mi finca protegido y acceso
+  directo al conteo pendiente. Conteo presenta la acción principal antes del
+  detalle de pasos; Historial prioriza los conteos y permite desplegar alertas.
+
+- Conteo e historial filtran tropas con saldo positivo en el predio y tipo
+  compatible con su uso. Inicio bloqueado sin asignaciones o ante errores,
+  con validación transaccional de tipo y existencias en backend. Respuestas
+  tardías no sustituyen el alcance seleccionado. Se retiran sector y
+  observación inicial del formulario; se conservan notas del resultado.
+  Historial mantiene todas las sesiones y limpia filtros que dejan de aplicar.
+- Cupos explícitos de una o dos tropas por predio, validación atómica de todos
+  los ingresos y protección contra ingresos simultáneos de grupos distintos.
+  Predios de un cupo exigen traslado completo salvo la selección parcial de
+  animales generales para engorda; el remanente se conserva en origen. Una
+  venta previa conserva un movimiento separado. Predios de dos cupos permiten
+  traslados parciales.
+
+- Registro inicial guiado por pasos: finca, predio, datos complementarios,
+  ganado inicial o traslado y fotografías opcionales. Agregar otro predio
+  permite registrar ganado que ingresa o trasladar una tropa existente.
+- Tropas clasificadas como general o engorda. Predios de engorda solo admiten
+  engorda; rotación solo general; mixto admite ambas. Compras y nacimientos
+  solo para tropas generales, también validado en backend. Un traslado puede
+  cambiar de general a engorda, pero no de engorda a general.
+- Registro de movimiento visible por tarjeta de predio, con origen fijo y
+  destinos filtrados por tipo y ocupación; retirada de acciones globales.
+  Selectores dependientes limpian destinos incompatibles. Cantidades,
+  superficie y coordenadas se validan sin alterar el valor pegado. El registro
+  guiado filtra orígenes con ganado y congela movimientos inciertos para
+  reintentarlos sin duplicar ni movimiento ni tropa.
+- Las fotografías de la propiedad también se pueden cargar desde la edición del
+  predio, no solo desde la ficha y el registro inicial.
+- Existencias por tropa/ubicación, traslados atómicos e idempotentes y ajustes
+  manuales justificados. Las coordenadas del predio ya se capturan en la app.
+- Resumen de predio con datos, ganado presente, tropas, último conteo y
+  diferencias pendientes. Ficha de predio con edición, fotos y movimientos
+  relacionados; nombre del predio visible y regreso a Mi finca en las
+  cuatro secciones.
+- La cantidad declarada se calcula en el backend y se muestra antes de iniciar.
+  Una sesión activa se recupera con `GET /sesion-activa`; el bloqueo de
+  inventario dura mientras la sesión siga PENDIENTE/INICIADA/EN MARCHA, aunque
+  el lease BLE expire. Las sesiones heredadas sin `predio_id` no bloquean el
+  modelo nuevo. Los errores de conexión muestran la causa y las instrucciones
+  de `adb reverse` en lugar de un mensaje genérico.
+- Historial filtrado y global anterior, ficha ampliada con estado de sesión,
+  fechas, duración, operador, dispositivo, observaciones iniciales y finales,
+  y comprobante PDF con la misma jerarquía.
+- Fotos privadas de cámara/galería con cupos y recuperación de cargas fallidas.
+  `storage.rules` niega el acceso directo y `firebase.json` declara las reglas.
+  Requiere FIREBASE_STORAGE_BUCKET y permisos del bucket en el backend.
+- Suites de inventario, contexto, fotos, navegación, formularios y registro
+  guiado; captura visual mediante Flutter Test Engine. Sin despliegue ni uso de
+  hardware.
+- Se fija image 4.5.4 para evitar la incompatibilidad decodeLazy entre image
+  4.11 y archive 4.0.9 bajo el SDK Flutter actual.
 
 ### Integracion ESP32, Jetson y app (2026-10-31, sin despliegue)
 

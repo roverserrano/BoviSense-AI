@@ -11,6 +11,8 @@ tener otra version.
 | `lora_jetson_rx.py` | Receptor SX1278, autenticacion `C1`/`R1`, sesion y control del worker. |
 | `run_bovino.py` | Detector de camara CSI + TensorRT; publica eventos `COUNT_*`. |
 | `secure_protocol.py` | Envolventes firmadas, antirreplay y estado en SQLite. |
+| `trusted_clock.py` | UTC autenticada por la app, sin cambiar el reloj de Linux. |
+| `test_trusted_clock.py` | Arranque desfasado, firmas, repeticion y reloj de sesion. |
 | `test_secure_protocol.py` | Pruebas del protocolo y del control de radio. |
 | `test_tracking_logic.py` | Pruebas de la logica de tracking del worker. |
 | `test_runtime_reliability.py` | Regresiones de camara, supervision, modelo y persistencia sin hardware. |
@@ -36,8 +38,9 @@ tener otra version.
 
 ## Despliegue
 
-1. Copiar `lora_jetson_rx.py` (y `secure_protocol.py`) al directorio de trabajo.
-2. Copiar `run_bovino.py` si el worker tambien cambio.
+1. Copiar `lora_jetson_rx.py`, `secure_protocol.py` y `trusted_clock.py` al directorio de trabajo.
+2. Copiar `run_bovino.py` si el worker tambien cambio. Si esta en otro
+   directorio, copiar tambien `trusted_clock.py` junto al worker.
 3. Copiar el drop-in a
    `/etc/systemd/system/bovisense-lora.service.d/unbuffered.conf` y ejecutar
    `sudo systemctl daemon-reload && sudo systemctl restart bovisense-lora`.
@@ -172,8 +175,16 @@ y los videos anotados son parte de la validacion de la tesis.
 
 ```bash
 cd jetson
-python3 -B -m unittest test_secure_protocol test_tracking_logic test_runtime_reliability
+python3 -B -m unittest test_secure_protocol test_tracking_logic test_runtime_reliability test_trusted_clock
 ```
 
 No requieren hardware: el SX1278, TensorRT y CUDA se sustituyen por dobles de
 prueba.
+
+## Hora automatica en campo
+
+La app actualizada transporta la UTC firmada del backend por BLE y LoRa antes
+de operar. No hay un ajuste manual ni se necesitan permisos root.
+`IOT_DEVICE_ID` debe coincidir en servidor y Jetson (`jetson-01` por defecto).
+Protocolo, limites, actualizacion y pruebas:
+[sincronizacion horaria](../comunicacion-iot/docs/sincronizacion-horaria.md).

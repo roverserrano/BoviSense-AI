@@ -14,6 +14,9 @@ class GanaderoDashboardModel {
     this.ultimoConteo,
     this.conteosRecientes = const [],
     this.alertasRecientes = const [],
+    this.resumenPredio,
+    this.resumenFinca,
+    this.diferenciasPendientes = 0,
   });
 
   final ConfiguracionSistemaModel? configuracion;
@@ -21,9 +24,12 @@ class GanaderoDashboardModel {
   final ConteoModel? ultimoConteo;
   final List<ConteoModel> conteosRecientes;
   final List<AlertaModel> alertasRecientes;
+  final Map<String, dynamic>? resumenPredio;
+  final Map<String, dynamic>? resumenFinca;
   final int cantidadConteos;
   final int alertasPendientes;
   final int ultimaDiferencia;
+  final int diferenciasPendientes;
 
   factory GanaderoDashboardModel.fromJson(Map<String, dynamic> json) {
     final conteosRaw = (json['conteos_recientes'] as List<dynamic>? ?? []);
@@ -49,9 +55,16 @@ class GanaderoDashboardModel {
       alertasRecientes: alertasRaw
           .map((e) => AlertaModel.fromJson(Map<String, dynamic>.from(e as Map)))
           .toList(),
+      resumenPredio: json['resumen_predio'] is Map<String, dynamic>
+          ? Map<String, dynamic>.from(json['resumen_predio'] as Map)
+          : null,
+      resumenFinca: json['resumen_finca'] is Map<String, dynamic>
+          ? Map<String, dynamic>.from(json['resumen_finca'] as Map)
+          : null,
       cantidadConteos: jsonToInt(json['cantidad_conteos']),
       alertasPendientes: jsonToInt(json['alertas_pendientes']),
       ultimaDiferencia: jsonToInt(json['ultima_diferencia']),
+      diferenciasPendientes: jsonToInt(json['diferencias_pendientes']),
     );
   }
 }

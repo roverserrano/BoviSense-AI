@@ -3,11 +3,13 @@ import 'package:provider/provider.dart';
 
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_typography.dart';
+import '../../core/utils/formatters.dart';
+import '../../data/models/conteo_model.dart';
+import '../../data/repositories/ganadero_repository.dart';
 import '../../data/services/esp32_ble_bridge_service.dart';
 import '../../viewmodels/auth_view_model.dart';
 import '../../viewmodels/ganadero_view_model.dart';
 import '../common/bovisense_ui.dart';
-import '../common/session_actions.dart';
 import 'conteo_detalle_page.dart';
 import 'ganadero_nav.dart';
 import 'widgets/ganadero_widgets.dart';
@@ -24,19 +26,22 @@ class _GanaderoDashboardPageState extends State<GanaderoDashboardPage> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
       final vm = context.read<GanaderoViewModel>();
       await vm.loadDashboard();
       await vm.loadAlertas();
     });
   }
 
+  bool _needsStock(GanaderoViewModel vm) {
+    final summary = vm.dashboard?.resumenPredio;
+    if (summary == null) return vm.configuracion == null;
+    return ((summary['ganado_presente'] as num?)?.toInt() ?? 0) <= 0;
+  }
+
   Future<void> _openStep() async {
     final vm = context.read<GanaderoViewModel>();
-    if (vm.configuracion == null) {
-      goToGanaderoTab(context, 1);
-      return;
-    }
-    goToGanaderoTab(context, 2);
+    goToGanaderoTab(context, _needsStock(vm) ? 3 : 1);
   }
 
   @override
@@ -46,15 +51,17 @@ class _GanaderoDashboardPageState extends State<GanaderoDashboardPage> {
     final bridge = context.watch<Esp32BleBridgeService>();
     final dashboard = vm.dashboard;
     final usuario = authVm.currentUser;
+    final predio = context.read<GanaderoRepository>().selectedPredio;
     final (nextTitle, nextDescription, nextButton) = _nextStepContent(
       vm,
       bridge,
     );
 
     return Scaffold(
-      appBar: AppTopBar(
-        titleText: 'Panel principal',
-        actions: const [SessionActionsMenu()],
+      appBar: PredioTopBar(
+        context: context,
+        section: 'Resumen',
+        predioName: predio?['nombre']?.toString() ?? 'Predio',
       ),
       bottomNavigationBar: GanaderoBottomNavBar(
         currentIndex: 0,
@@ -69,6 +76,7 @@ class _GanaderoDashboardPageState extends State<GanaderoDashboardPage> {
           await vm.loadAlertas();
         },
         child: ListView(
+          key: const PageStorageKey('Resumen-scroll'),
           padding: const EdgeInsets.all(16),
           children: [
             Row(
@@ -94,7 +102,7 @@ class _GanaderoDashboardPageState extends State<GanaderoDashboardPage> {
                       ),
                       const SizedBox(height: 3),
                       Text(
-                        usuario?.rol ?? 'usuario',
+                        predio?['nombre']?.toString() ?? 'Resumen del predio',
                         style: AppTypography.caption,
                       ),
                     ],
@@ -103,6 +111,15 @@ class _GanaderoDashboardPageState extends State<GanaderoDashboardPage> {
               ],
             ),
             const SizedBox(height: 14),
+            if (dashboard?.resumenPredio != null) ...[
+              _PredioSummaryCard(
+                predio: predio ?? const {},
+                resumen: dashboard!.resumenPredio!,
+                ultimoConteo: dashboard.ultimoConteo,
+                alertasPendientes: dashboard.alertasPendientes,
+              ),
+              const SizedBox(height: 14),
+            ],
             NextStepCard(
               title: nextTitle,
               description: nextDescription,
@@ -110,7 +127,7 @@ class _GanaderoDashboardPageState extends State<GanaderoDashboardPage> {
               onPressed: _openStep,
             ),
             const SizedBox(height: 16),
-            const SectionTitle(text: 'Resumen'),
+            const SectionTitle(text: 'Actividad'),
             if (vm.isLoadingDashboard && dashboard == null)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 28),
@@ -164,7 +181,7 @@ class _GanaderoDashboardPageState extends State<GanaderoDashboardPage> {
               const SizedBox(height: 8),
               OutlineActionButton(
                 label: 'Ver alertas',
-                onPressed: () => goToGanaderoTab(context, 3),
+                onPressed: () => goToGanaderoTab(context, 2),
               ),
             ],
             const SizedBox(height: 16),
@@ -220,11 +237,11 @@ class _GanaderoDashboardPageState extends State<GanaderoDashboardPage> {
     GanaderoViewModel vm,
     Esp32BleBridgeService bridge,
   ) {
-    if (vm.configuracion == null) {
+    if (_needsStock(vm)) {
       return (
-        'Configura tu finca',
-        'Completa los datos base para comparar tus conteos.',
-        'Configurar ahora',
+        'Registra el ganado del predio',
+        'Declara una tropa o registra un movimiento antes de iniciar el conteo.',
+        'Ver predio',
       );
     }
 
@@ -242,6 +259,120 @@ class _GanaderoDashboardPageState extends State<GanaderoDashboardPage> {
       'El equipo está listo',
       'Puedes iniciar el conteo en este momento.',
       'Iniciar flujo',
+    );
+  }
+}
+
+class _PredioSummaryCard extends StatelessWidget {
+  const _PredioSummaryCard({
+    required this.predio,
+    required this.resumen,
+    required this.ultimoConteo,
+    required this.alertasPendientes,
+  });
+
+  final Map<String, dynamic> predio;
+  final Map<String, dynamic> resumen;
+  final ConteoModel? ultimoConteo;
+  final int alertasPendientes;
+
+  @override
+  Widget build(BuildContext context) {
+    final data = {...predio, ...resumen};
+    final existencias = (resumen['existencias'] as List? ?? const [])
+        .map((item) => Map<String, dynamic>.from(item as Map))
+        .where((item) => ((item['cantidad'] as num?)?.toInt() ?? 0) > 0)
+        .toList();
+    final ganado = (resumen['ganado_presente'] as num?)?.toInt() ?? 0;
+    final count = ultimoConteo;
+    final countScope = count == null
+        ? ''
+        : (count.tropaId == null
+              ? ' · Todo el predio'
+              : ' · ${count.contexto['tropa_nombre'] ?? 'Tropa'}');
+    final uso = switch ((data['uso'] ?? '').toString()) {
+      'rotacion' => 'Rotación',
+      'engorda' => 'Engorda',
+      'mixto' => 'Mixto',
+      final value => value,
+    };
+    return BoviCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Resumen del predio',
+            style: Theme.of(context).textTheme.titleLarge,
+          ),
+          const SizedBox(height: 8),
+          Text(
+            [
+              if ((data['municipio'] ?? '').toString().isNotEmpty)
+                data['municipio'],
+              if ((data['departamento'] ?? '').toString().isNotEmpty)
+                data['departamento'],
+              if ((data['superficie_ha'] ?? '').toString().isNotEmpty)
+                '${data['superficie_ha']} ha',
+              uso,
+            ].join(' · '),
+            style: const TextStyle(color: AppColors.muted),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            'Ganado presente: $ganado cabezas',
+            key: const Key('predio-present-cattle'),
+            style: const TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.w700,
+              color: AppColors.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          if (existencias.isEmpty)
+            const Text(
+              'Sin tropas con existencias declaradas en este predio.',
+              style: TextStyle(color: AppColors.warning),
+            )
+          else
+            for (final row in existencias)
+              Text(
+                '${row['tropa_nombre'] ?? row['tropa_id']} '
+                '(${row['tropa_tipo'] == 'engorda' ? 'Engorda' : 'Tropa general'}): '
+                '${row['cantidad']} cabezas',
+                style: const TextStyle(color: AppColors.textSecondary),
+              ),
+          const SizedBox(height: 12),
+          const Divider(),
+          const SizedBox(height: 8),
+          Text(
+            count == null
+                ? 'Último conteo: sin registros'
+                : 'Último conteo: ${count.cantidadDetectada} detectadas · ${formatDateTime(count.fechaHoraInicio)}$countScope',
+            style: const TextStyle(fontSize: 13),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            alertasPendientes == 0
+                ? 'Diferencias pendientes: ninguna'
+                : 'Diferencias pendientes: $alertasPendientes alerta(s) sin leer',
+            style: TextStyle(
+              fontSize: 13,
+              color: alertasPendientes == 0
+                  ? AppColors.success
+                  : AppColors.warning,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: () => goToGanaderoTab(context, 3),
+              icon: const Icon(Icons.map_outlined),
+              label: const Text('Ver ficha del predio'),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

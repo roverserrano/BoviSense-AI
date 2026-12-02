@@ -8,6 +8,7 @@
 #error "Selecciona ESP32 Dev Module / ESP32-WROOM-32 con BLE."
 #endif
 #include <SPI.h>
+#include <Wire.h>
 #include <LoRa.h>
 #include <BLEDevice.h>
 #include <BLEServer.h>
@@ -19,8 +20,9 @@
 #include <freertos/queue.h>
 #include <atomic>
 #include "bridge_protocol.h"
+#include "bridge_lcd.h"
 
-static const char *FIRMWARE_VERSION = "bovisense-c1r1-2.0";
+static const char *FIRMWARE_VERSION = "bovisense-c1r1-2.1-lcd";
 static const char *BLE_DEVICE_NAME = "BoviSense-Bridge";
 static const char *BLE_SERVICE_UUID = "7d2f0001-1f3b-4a9b-8f2a-b05e00000001";
 static const char *BLE_RX_CHAR_UUID = "7d2f0002-1f3b-4a9b-8f2a-b05e00000001";
@@ -43,6 +45,11 @@ static const esp_power_level_t BLE_TX_POWER_LEVEL = ESP_PWR_LVL_N12;
 static const uint32_t LORA_SPI_HZ = 8000000;  // Mismo bus/settings de LoRa 0.8.0.
 static const uint8_t REG_IRQ_FLAGS = 0x12;
 static const uint8_t IRQ_TX_DONE = 0x08;
+// LCD I2C 16x2, direcciones PCF8574 0x27/0x3F. Bus independiente del SPI LoRa.
+static const int LCD_SDA_PIN = 21;
+static const int LCD_SCL_PIN = 22;
+bridge::FarmerDisplay farmerDisplay;
+bridge::Lcd16x2<TwoWire> lcdPanel(Wire);
 
 struct CommandFrame { uint32_t epoch; char text[bridge::COMMAND_LIMIT + 1]; };
 struct BleMessage { uint32_t epoch; char text[bridge::RESPONSE_LIMIT + 1]; };
@@ -92,6 +99,7 @@ bool notifyApp(const char *message, uint32_t epoch) {
 
 void notifyBridgeError(const char *request, const char *reason, uint32_t epoch) {
   if (!bridge::hexId(request)) return;
+  if (epoch == connectionEpoch.load()) farmerDisplay.error(reason);
   char message[bridge::RESPONSE_LIMIT + 1];
   snprintf(message, sizeof(message), "B0|%s|ERROR|%s", request, reason);
   notifyApp(message, epoch);  // B0 es diagnostico local, nunca prueba de conteo.
@@ -131,6 +139,7 @@ void resetRadioAfterFailure() {
   LoRa.end();
   lastLoRaInitAttempt = millis();
   loRaInitDelay = LORA_INIT_RETRY_MS;
+  farmerDisplay.radio(false);
 }
 
 uint8_t radioRegister(uint8_t address, uint8_t value = 0, bool write = false) {
@@ -185,7 +194,7 @@ void handleCommand(const CommandFrame &command) {
   if (command.epoch != connectionEpoch.load()) return;
   bridge::Envelope envelope;
   if (!bridge::commandEnvelope(command.text, envelope)) {
-    Serial.println(F("[Bridge] C1 malformado descartado"));
+    Serial.println(F("[Bridge] Comando malformado descartado"));
     return;
   }
   if (pending.sameCommand(command.text)) return;  // Reintenta el temporizador, sin renovar el plazo.
@@ -201,6 +210,7 @@ void handleCommand(const CommandFrame &command) {
     }
   }
   pending.start(command.text, envelope, millis(), command.epoch);
+  farmerDisplay.command(command.text);
   startLoRaTransmission();
 }
 
@@ -224,7 +234,8 @@ void pollLoRa() {
       !bridge::responseEnvelope(incoming, envelope) || !pending.matches(envelope) ||
       pending.epoch != connectionEpoch.load() || pending.expired(millis())) return;
   ++rxCounter;
-  Serial.printf("[LoRa RX] R1 candidato id=%.8s RSSI=%d SNR=%.1f\n", envelope.request, rssi, snr);
+  Serial.printf("[LoRa RX] respuesta candidata id=%.8s RSSI=%d SNR=%.1f\n", envelope.request, rssi, snr);
+  farmerDisplay.response(pending.command, incoming, millis());
   if (notifyApp(incoming, pending.epoch)) pending.received = true;
   // La segunda copia de Jetson puede reconstruir una notificacion incompleta.
   // Conservar correlacion hasta otro comando o el plazo; no es un ACK.
@@ -291,6 +302,7 @@ void serviceConnectionChange() {
   }
   bleAdvertisingStarted = false;
   lastAdvertisingAttempt = millis() - BLE_ADVERTISING_CHECK_INTERVAL_MS;
+  farmerDisplay.connection(bleClientConnected.load());
   Serial.println(bleClientConnected.load() ? F("[BLE] Cliente conectado") : F("[BLE] Cliente desconectado; consultar estado al reconectar"));
 }
 
@@ -343,6 +355,7 @@ void trySetupLoRaIfDue() {
   LoRa.setPins(LORA_SS_PIN, LORA_RST_PIN, LORA_DIO0_PIN);
   LoRa.setSPIFrequency(LORA_SPI_HZ);
   if (!LoRa.begin(LORA_FREQUENCY_HZ)) {
+    farmerDisplay.radio(false);
     Serial.println(F("[LoRa] SX1278 no disponible; reintento en 15 s"));
     return;
   }
@@ -354,6 +367,7 @@ void trySetupLoRaIfDue() {
   LoRa.enableCrc();
   LoRa.receive();
   loraReady = true;
+  farmerDisplay.radio(true);
   Serial.println(F("[LoRa] 433MHz SF=7 BW=125kHz CR=4/5 CRC=ON Sync=0xF3 TX=17dBm"));
   Serial.println(F("[LoRa] Pines: SS=5 RST=14 DIO0=4 (SPI predeterminado ESP32)"));
 }
@@ -381,6 +395,7 @@ void pollSerial() {
 
 void setup() {
   Serial.begin(115200);
+  lcdPanel.begin(millis(), LCD_SDA_PIN, LCD_SCL_PIN);
   pinMode(LORA_RST_PIN, OUTPUT);
   digitalWrite(LORA_RST_PIN, LOW);
   setCpuFrequencyMhz(CPU_FREQUENCY_MHZ);
@@ -392,16 +407,22 @@ void setup() {
   notificationQueue = xQueueCreate(4, sizeof(BleMessage));
   errorQueue = xQueueCreate(4, sizeof(BridgeError));
   if (!commandQueue || !notificationQueue || !errorQueue) {
+    farmerDisplay.fatal();
     Serial.println(F("[Boot] No hay memoria para colas; puente inactivo"));
     return;
   }
   setupBLE();
+  farmerDisplay.waiting();
   lastLoRaInitAttempt = millis();
   bootReady = true;
 }
 
 void loop() {
-  if (!bootReady) { delay(100); return; }
+  if (!bootReady) {
+    lcdPanel.poll(millis(), farmerDisplay.frame(millis()));
+    delay(1);
+    return;
+  }
   serviceConnectionChange();
   pollTransmission();
   pollLoRa();
@@ -414,5 +435,8 @@ void loop() {
   pollBleNotifications();
   ensureBleAdvertising();
   trySetupLoRaIfDue();
+  // LCD al final y fuera de TX: una sola transaccion I2C corta por iteracion.
+  // No se limpia/redibuja toda la pantalla ni se retrasa un mensaje LoRa.
+  if (!transmitting) lcdPanel.poll(millis(), farmerDisplay.frame(millis()));
   delay(1);  // Cede CPU al stack BLE/FreeRTOS y al watchdog.
 }

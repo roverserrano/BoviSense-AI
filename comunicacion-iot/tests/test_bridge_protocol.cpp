@@ -39,6 +39,26 @@ int main(int argc, char **argv) {
   CHECK(!bridge::responseEnvelope((response() + "|extra").c_str(), envelope));
   CHECK(!bridge::responseEnvelope(("R1|" + id + "|" + id + "|UNKNOWN|-|2000000000|-|" + mac).c_str(), envelope));
 
+  const std::string device(16, 'd');
+  const auto begin = "A1|" + id + "|" + device + "|" + mac;
+  const auto challenge = "B1|" + id + "|" + device + "|" + other + "|" + mac;
+  const auto grant = "F1|" + id + "|" + device + "|" + other + "|1796074451000|" + mac;
+  const auto ack = "K1|" + id + "|" + device + "|" + other + "|OK|1796074452000|" + mac;
+  bridge::Transaction clockTransaction;
+  CHECK(bridge::commandEnvelope(begin.c_str(), envelope));
+  clockTransaction.start(begin.c_str(), envelope, 1000, 1);
+  CHECK(bridge::responseEnvelope(challenge.c_str(), envelope));
+  CHECK(clockTransaction.matches(envelope));
+  CHECK(bridge::commandEnvelope(grant.c_str(), envelope));
+  clockTransaction.start(grant.c_str(), envelope, 2000, 1);
+  CHECK(bridge::responseEnvelope(challenge.c_str(), envelope));
+  CHECK(!clockTransaction.matches(envelope));  // B1 tardia no completa F1.
+  CHECK(bridge::responseEnvelope(ack.c_str(), envelope));
+  CHECK(clockTransaction.matches(envelope));
+  CHECK(!bridge::commandEnvelope((begin + "|extra").c_str(), envelope));
+  CHECK(!bridge::commandEnvelope(("F1|" + id + "|" + device + "|" + other + "|NaN|" + mac).c_str(), envelope));
+  CHECK(!bridge::responseEnvelope((ack + "|extra").c_str(), envelope));
+
   bridge::LineAssembler<bridge::COMMAND_LIMIT> parser;
   const auto framed = "~" + command() + "\n";
   unsigned complete = 0;

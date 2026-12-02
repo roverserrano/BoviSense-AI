@@ -3,6 +3,7 @@ const { FieldPath, Timestamp } = require('firebase-admin/firestore');
 const { object, text, integer, documentId, hexId, HttpError, respondError } = require('../utils/validation');
 const { createIotService } = require('../services/iotService');
 const iot = createIotService(db);
+const clockSync = require('../services/clockSyncService').createClockSyncService(db);
 
 function serializeTimestamp(value) {
     if (!value) return null;
@@ -82,14 +83,45 @@ function mapConteo(doc) {
 
     return {
         id: doc.id,
+        ...mapContext(data),
+        session_id: data.session_id ?? null,
+        device_id: data.device_id ?? null,
         fecha_hora_inicio: serializeTimestamp(data.fecha_hora_inicio),
         fecha_hora_fin: serializeTimestamp(data.fecha_hora_fin),
+        fecha_guardado: serializeTimestamp(data.fecha_guardado),
         cantidad_detectada: toInt(data.cantidad_detectada),
         cantidad_esperada: toInt(data.cantidad_esperada),
         diferencia: toInt(data.diferencia),
         estado_conteo: (data.estado_conteo || '').toString(),
         origen: (data.origen || 'lora').toString(),
         resumen: (data.resumen || '').toString(),
+        observaciones: (data.observaciones || '').toString(),
+    };
+}
+
+function mapContext(data) {
+    return {
+        predio_id: data.predio_id ?? null,
+        tropa_id: data.tropa_id ?? null,
+        tropa_nombre: data.tropa_nombre ?? null,
+        tropa_tipo: data.tropa_tipo ?? null,
+        observaciones_iniciales: data.observaciones_iniciales ?? '',
+        nombre_finca: data.nombre_finca ?? '',
+        nombre_predio: data.predio_id
+            ? (data.nombre_predio ?? '')
+            : 'Histórico anterior · Predio no registrado',
+        municipio: data.municipio ?? null,
+        superficie_ha: data.superficie_ha ?? null,
+        uso: data.uso ?? null,
+        ...Object.fromEntries(['ubicacion', 'departamento', 'comunidad', 'referencia', 'latitud', 'longitud']
+            .filter(key => data[key] !== undefined).map(key => [key, data[key]])),
+        operador_nombre: data.operador_nombre ?? '',
+        tropas_incluidas: data.tropas_incluidas ?? [],
+        tropas_incluidas_nombres: data.tropas_incluidas_nombres ?? [],
+        lugar_paso: data.lugar_paso ?? '',
+        estado_sesion: data.estado_sesion ?? null,
+        resultado_autenticado: data.resultado_autenticado === true,
+        duracion_segundos: Number.isSafeInteger(data.duracion_segundos) ? data.duracion_segundos : null,
     };
 }
 
@@ -98,6 +130,8 @@ function mapAlerta(doc) {
 
     return {
         id: doc.id,
+        ...mapContext(data),
+        session_id: data.session_id ?? null,
         mensaje: (data.mensaje || '').toString(),
         fecha_hora: serializeTimestamp(data.fecha_hora),
         tipo: (data.tipo || 'informativa').toString(),
@@ -135,28 +169,61 @@ async function getConfigDoc(uid, refs) {
     return legacy.docs[0] || current;
 }
 
-async function getRecentConteos(uid, refs, limit = 5) {
-    const [current, legacy] = await Promise.all([
-        refs.conteosRef.orderBy('fecha_hora_inicio', 'desc').limit(limit).get(),
-        db.collection('Conteos').where('uid', '==', uid).limit(100).get(),
-    ]);
-    const docsById = new Map();
-    for (const doc of [...legacy.docs, ...current.docs]) docsById.set(doc.id, doc);
-    return [...docsById.values()]
-        .sort((a, b) => timestampMillis(b.data()?.fecha_hora_inicio) - timestampMillis(a.data()?.fecha_hora_inicio))
-        .slice(0, limit);
+function parseFilters(query = {}) {
+    const filters = {};
+    for (const key of ['predio_id', 'tropa_id']) {
+        if (query[key] !== undefined) filters[key] = documentId(query[key]);
+    }
+    for (const [key, value] of [
+        ['desde', query.desde ?? query.fecha_desde], ['hasta', query.hasta ?? query.fecha_hasta],
+    ]) {
+        if (value === undefined) continue;
+        if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2}))?$/.test(value)) {
+            throw new HttpError(400, 'Fecha de filtro invalida.');
+        }
+        const day = value.slice(0, 10);
+        const parsedDay = new Date(`${day}T00:00:00Z`);
+        const millis = Date.parse(value.length === 10 ? `${day}T00:00:00Z` : value);
+        if (!Number.isFinite(millis) || Number.isNaN(parsedDay.getTime()) || parsedDay.toISOString().slice(0, 10) !== day) {
+            throw new HttpError(400, 'Fecha de filtro invalida.');
+        }
+        filters[key] = millis + (key === 'hasta' && value.length === 10 ? 86400000 - 1 : 0);
+    }
+    if (filters.desde !== undefined && filters.hasta !== undefined && filters.desde > filters.hasta) {
+        throw new HttpError(400, 'El rango de fechas no es valido.');
+    }
+    return filters;
 }
 
-async function getRecentAlertas(uid, refs, limit = 5) {
+function matchesFilters(doc, sortField, filters) {
+    const data = doc.data() || {};
+    // Un registro sin predio solo tiene sentido en la vista global.
+    if ((filters.predio_id || filters.tropa_id) && !data.predio_id) return false;
+    if (filters.predio_id && data.predio_id !== filters.predio_id) return false;
+    if (filters.tropa_id && data.tropa_id !== filters.tropa_id) return false;
+    const millis = timestampMillis(data[sortField]);
+    return (filters.desde === undefined || millis >= filters.desde)
+        && (filters.hasta === undefined || millis <= filters.hasta);
+}
+
+function compareDocs(a, b, sortField) {
+    const difference = timestampMillis(b.data()?.[sortField]) - timestampMillis(a.data()?.[sortField]);
+    return difference || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+}
+
+async function dashboardRecords(uid, ref, name, sortField, filters) {
     const [current, legacy] = await Promise.all([
-        refs.alertasRef.orderBy('fecha_hora', 'desc').limit(limit).get(),
-        db.collection('Alertas').where('uid', '==', uid).limit(100).get(),
+        ref.get(), db.collection(name).where('uid', '==', uid).get(),
     ]);
-    const docsById = new Map();
-    for (const doc of [...legacy.docs, ...current.docs]) docsById.set(doc.id, doc);
-    return [...docsById.values()]
-        .sort((a, b) => timestampMillis(b.data()?.fecha_hora) - timestampMillis(a.data()?.fecha_hora))
-        .slice(0, limit);
+    const currentById = new Map(current.docs.map(doc => [doc.id, doc]));
+    const all = [...legacy.docs, ...current.docs]
+        .filter(doc => matchesFilters(currentById.get(doc.id) || doc, sortField, filters));
+    const unique = new Map(all.map(doc => [doc.id, doc]));
+    return {
+        recent: [...unique.values()].sort((a, b) => compareDocs(a, b, sortField)).slice(0, 5),
+        total: all.length,
+        pending: all.filter(doc => (currentById.get(doc.id) || doc).data().leida === false).length,
+    };
 }
 
 // Cursor compuesto `fechaEnMillis_id`. La fecha sola no basta cuando varios
@@ -196,34 +263,43 @@ function isBeforeCursor(doc, sortField, cursor) {
 // ordenar) se filtra en memoria con el mismo criterio dentro de una ventana
 // acotada.
 const LEGACY_SCAN_LIMIT = 200;
-async function listOwnedMerged(uid, refs, name, sortField, cursorValue, limit = 30) {
+async function listOwnedMerged(uid, refs, name, sortField, cursorValue, limit = 30, filters = {}) {
     const ref = name === 'Conteos' ? refs.conteosRef : refs.alertasRef;
     const cursor = parseCursor(cursorValue);
     const fetchLimit = limit + 1;
-    let request = ref.orderBy(sortField, 'desc')
-        .orderBy(FieldPath.documentId(), 'desc')
-        .limit(fetchLimit);
-    if (cursor) request = request.startAfter(Timestamp.fromMillis(cursor.millis), cursor.id);
-
-    const [current, legacy] = await Promise.all([
-        request.get(),
-        db.collection(name).where('uid', '==', uid).limit(LEGACY_SCAN_LIMIT).get(),
-    ]);
-
+    const legacy = await db.collection(name).where('uid', '==', uid).limit(LEGACY_SCAN_LIMIT).get();
     const docsById = new Map();
-    for (const doc of [...legacy.docs, ...current.docs]) {
-        if (!isBeforeCursor(doc, sortField, cursor)) continue;
+    // La version actual prevalece incluso si cambio de fecha o de contexto.
+    const canonicalLegacy = await Promise.all(legacy.docs.map(async doc => {
+        const current = await ref.doc(doc.id).get();
+        return current.exists ? current : doc;
+    }));
+    for (const doc of canonicalLegacy) {
+        if (!isBeforeCursor(doc, sortField, cursor) || !matchesFilters(doc, sortField, filters)) continue;
         docsById.set(doc.id, doc);
     }
-    const docs = [...docsById.values()].sort((a, b) => {
-        const difference = timestampMillis(b.data()?.[sortField]) - timestampMillis(a.data()?.[sortField]);
-        if (difference !== 0) return difference;
-        return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
-    });
+    let position = cursor;
+    let matchingCurrent = 0;
+    // Avanzar entre otros predios hasta reunir suficientes coincidencias.
+    while (matchingCurrent < fetchLimit) {
+        let request = ref.orderBy(sortField, 'desc')
+            .orderBy(FieldPath.documentId(), 'desc').limit(fetchLimit);
+        if (position) request = request.startAfter(Timestamp.fromMillis(position.millis), position.id);
+        const batch = await request.get();
+        for (const doc of batch.docs) {
+            if (!matchesFilters(doc, sortField, filters)) continue;
+            docsById.set(doc.id, doc);
+            matchingCurrent += 1;
+        }
+        if (batch.docs.length < fetchLimit) break;
+        const last = batch.docs[batch.docs.length - 1];
+        position = { millis: timestampMillis(last.data()?.[sortField]), id: last.id };
+    }
+    const docs = [...docsById.values()].sort((a, b) => compareDocs(a, b, sortField));
 
     const page = docs.slice(0, limit);
     const last = page[page.length - 1];
-    const hasMore = docs.length > page.length || current.docs.length >= fetchLimit;
+    const hasMore = docs.length > page.length;
     return {
         docs: page,
         next_cursor: hasMore && last
@@ -252,6 +328,50 @@ async function getDispositivo(uid) {
     if (isPlaceholderDispositivo(data)) return null;
 
     return mapDispositivo(current);
+}
+
+async function loadPredioSummary(uid, predioId) {
+    const farmRef = db.collection('Usuarios').doc(uid)
+        .collection('Fincas').doc('general');
+    const [predio, tropas, stocks] = await Promise.all([
+        farmRef.collection('Predios').doc(predioId).get(),
+        farmRef.collection('Tropas').get(),
+        farmRef.collection('Existencias').where('predio_id', '==', predioId).get(),
+    ]);
+    const names = new Map(tropas.docs.map(doc => [doc.id, (doc.data().nombre || '').toString()]));
+    const types = new Map(tropas.docs.map(doc => [doc.id,
+        doc.data().tipo === 'engorda' ? 'engorda' : 'general']));
+    const existencias = stocks.docs.map(doc => {
+        const data = doc.data();
+        return {
+            tropa_id: data.tropa_id,
+            tropa_nombre: names.get(data.tropa_id) || data.tropa_id,
+            tropa_tipo: types.get(data.tropa_id) || 'general',
+            cantidad: toInt(data.cantidad),
+        };
+    }).sort((a, b) => a.tropa_id.localeCompare(b.tropa_id));
+    return {
+        ...(predio.exists ? predio.data() : {}),
+        id: predioId,
+        ganado_presente: existencias.reduce((sum, item) => sum + item.cantidad, 0),
+        existencias,
+    };
+}
+
+async function loadFarmSummary(uid) {
+    const farmRef = db.collection('Usuarios').doc(uid)
+        .collection('Fincas').doc('general');
+    const [farm, predios, tropas, stocks] = await Promise.all([
+        farmRef.get(), farmRef.collection('Predios').get(),
+        farmRef.collection('Tropas').get(), farmRef.collection('Existencias').get(),
+    ]);
+    return {
+        id: 'general',
+        nombre: farm.exists ? (farm.data().nombre || '').toString() : '',
+        total_declarado: stocks.docs.reduce((sum, doc) => sum + toInt(doc.data().cantidad), 0),
+        predios_activos: predios.docs.filter(doc => doc.data().archivado !== true).length,
+        tropas: tropas.docs.length,
+    };
 }
 
 function calcularDiferencia(cantidadEsperada, cantidadDetectada) {
@@ -290,34 +410,39 @@ function buildAlertData(diferencia) {
 async function obtenerDashboard(req, res) {
     try {
         const refs = getRefs(req.user.uid);
+        const filters = parseFilters(req.query);
         logGanadero(req, 'dashboard:start');
-        const [config, device, counts, alerts, legacyCounts, legacyAlerts, recent, recentAlerts] = await Promise.all([
-            getConfigDoc(req.user.uid, refs), getDispositivo(req.user.uid),
-            refs.conteosRef.count().get(), refs.alertasRef.where('leida', '==', false).count().get(),
-            db.collection('Conteos').where('uid', '==', req.user.uid).count().get(),
-            db.collection('Alertas').where('uid', '==', req.user.uid).where('leida', '==', false).count().get(),
-            getRecentConteos(req.user.uid, refs),
-            getRecentAlertas(req.user.uid, refs),
+        const [config, device, counts, alerts, predioSummary, farmSummary] = await Promise.all([
+            filters.predio_id
+                ? iot.getContext(req.user.uid, filters.predio_id, filters.tropa_id)
+                : getConfigDoc(req.user.uid, refs),
+            getDispositivo(req.user.uid),
+            dashboardRecords(req.user.uid, refs.conteosRef, 'Conteos', 'fecha_hora_inicio', filters),
+            dashboardRecords(req.user.uid, refs.alertasRef, 'Alertas', 'fecha_hora', filters),
+            filters.predio_id ? loadPredioSummary(req.user.uid, filters.predio_id) : null,
+            filters.predio_id ? null : loadFarmSummary(req.user.uid),
         ]);
-        const conteos = recent.map(mapConteo);
-        const currentCount = counts.data().count;
-        const legacyCount = legacyCounts.data().count;
-        const currentPendingAlerts = alerts.data().count;
-        const legacyPendingAlerts = legacyAlerts.data().count;
+        const conteos = counts.recent.map(mapConteo);
         logGanadero(req, 'dashboard:loaded', {
-            hasConfig: config.exists,
+            hasConfig: filters.predio_id ? true : config.exists,
             hasDevice: Boolean(device),
-            conteosActuales: currentCount,
-            conteosLegacy: legacyCount,
-            alertasActuales: currentPendingAlerts,
-            alertasLegacy: legacyPendingAlerts,
+            conteos: counts.total,
+            alertasPendientes: alerts.pending,
             recientes: conteos.length,
         });
         return res.json({
-            configuracion: mapConfiguracion(config), dispositivo: device,
-            conteos_recientes: conteos, alertas_recientes: recentAlerts.map(mapAlerta),
-            ultimo_conteo: conteos[0] || null, cantidad_conteos: currentCount + legacyCount,
-            alertas_pendientes: currentPendingAlerts + legacyPendingAlerts, ultima_diferencia: conteos[0]?.diferencia || 0,
+            configuracion: filters.predio_id
+                ? { ...mapContext(config), cantidad_esperada: config.cantidad_esperada }
+                : mapConfiguracion(config),
+            dispositivo: device,
+            resumen_predio: predioSummary
+                ? { ...predioSummary, ultimo_conteo: conteos[0] || null }
+                : null,
+            resumen_finca: farmSummary,
+            conteos_recientes: conteos, alertas_recientes: alerts.recent.map(mapAlerta),
+            ultimo_conteo: conteos[0] || null, cantidad_conteos: counts.total,
+            alertas_pendientes: alerts.pending, ultima_diferencia: conteos[0]?.diferencia || 0,
+            diferencias_pendientes: alerts.pending,
         });
     } catch (error) { return respondError(res, error); }
 }
@@ -353,6 +478,8 @@ async function registrarConteoReal(req, res) {
     try {
         const body = object(req.body);
         const sessionId = hexId(body.session_id);
+        const observaciones = body.observaciones == null || body.observaciones === ''
+            ? '' : text(body.observaciones, 'Observaciones', 1000);
         const verified = await iot.verify(req.user.uid, body.proof);
         if (verified.session !== sessionId || !verified.proof) throw new HttpError(400, 'Se requiere un resultado final autenticado.');
         const refs = getRefs(req.user.uid);
@@ -368,15 +495,25 @@ async function registrarConteoReal(req, res) {
             const cantidad = integer(data.count, 'Cantidad detectada');
             const esperada = integer(data.cantidad_esperada, 'Cantidad esperada', 1);
             const diferencia = calcularDiferencia(esperada, cantidad);
+            const context = mapContext(data);
+            const inicio = timestampMillis(data.started_at);
+            const fin = timestampMillis(data.finished_at);
+            const duracion = inicio > 0 && fin > 0
+                ? Math.max(0, Math.round((fin - inicio) / 1000)) : null;
             tx.create(conteoRef, {
+                ...context,
+                estado_sesion: (data.status || 'RESULT').toString(),
+                resultado_autenticado: true,
+                duracion_segundos: duracion,
+                observaciones, fecha_guardado: FieldValue.serverTimestamp(),
                 fecha_hora_inicio: data.started_at, fecha_hora_fin: data.finished_at,
                 cantidad_detectada: cantidad, cantidad_esperada: esperada, diferencia,
                 estado_conteo: 'finalizado', origen: 'lora_autenticado', session_id: sessionId,
-                device_id: data.device_id, nombre_finca: data.nombre_finca,
+                device_id: data.device_id,
                 resumen: buildResumen(cantidad, esperada, diferencia),
             });
             const alert = buildAlertData(diferencia);
-            if (alert) tx.create(alertRef, alert);
+            if (alert) tx.create(alertRef, { ...alert, ...context, session_id: sessionId });
             tx.set(refs.deviceRef, {
                 nombre_dispositivo: 'BoviSense Bridge', tipo_dispositivo: 'ESP32 + LoRa + Jetson',
                 ultima_sincronizacion: FieldValue.serverTimestamp(),
@@ -395,7 +532,7 @@ async function listarConteos(req, res) {
     try {
         const limit = integer(req.query.limit ?? 30, 'Limite', 1, 50);
         const result = await listOwnedMerged(
-            req.user.uid, getRefs(req.user.uid), 'Conteos', 'fecha_hora_inicio', req.query.cursor, limit,
+            req.user.uid, getRefs(req.user.uid), 'Conteos', 'fecha_hora_inicio', req.query.cursor, limit, parseFilters(req.query),
         );
         logGanadero(req, 'conteos:list', { total: result.docs.length, hasMore: Boolean(result.next_cursor) });
         return res.json({ conteos: result.docs.map(mapConteo), next_cursor: result.next_cursor });
@@ -414,7 +551,7 @@ async function listarAlertas(req, res) {
     try {
         const limit = integer(req.query.limit ?? 30, 'Limite', 1, 50);
         const result = await listOwnedMerged(
-            req.user.uid, getRefs(req.user.uid), 'Alertas', 'fecha_hora', req.query.cursor, limit,
+            req.user.uid, getRefs(req.user.uid), 'Alertas', 'fecha_hora', req.query.cursor, limit, parseFilters(req.query),
         );
         logGanadero(req, 'alertas:list', { total: result.docs.length, hasMore: Boolean(result.next_cursor) });
         return res.json({ alertas: result.docs.map(mapAlerta), next_cursor: result.next_cursor });
@@ -434,10 +571,38 @@ async function marcarAlertaLeida(req, res) {
     } catch (error) { return respondError(res, error); }
 }
 
+async function obtenerContextoConteo(req, res) {
+    try {
+        const predioId = documentId(req.query.predio_id);
+        const tropaId = req.query.tropa_id ? documentId(req.query.tropa_id) : null;
+        const context = await iot.getContext(req.user.uid, predioId, tropaId);
+        return res.json({
+            contexto: {
+                predio_id: context.predio_id,
+                tropa_id: context.tropa_id,
+                tropa_nombre: context.tropa_nombre,
+                tropa_tipo: context.tropa_tipo,
+                nombre_finca: context.nombre_finca,
+                nombre_predio: context.nombre_predio,
+                cantidad_esperada: context.cantidad_esperada,
+                tropas_incluidas: context.tropas_incluidas,
+                tropas_incluidas_nombres: context.tropas_incluidas_nombres,
+            },
+        });
+    } catch (error) { return respondError(res, error); }
+}
+
+async function obtenerSesionActiva(req, res) {
+    try {
+        return res.json({ sesion: await iot.activeSession(req.user.uid) });
+    } catch (error) { return respondError(res, error); }
+}
+
 async function emitirComando(req, res) {
     try {
         const result = await iot.issue(req.user.uid, req.body);
-        return res.json({ frame: result.frame, request_id: result.request_id, session_id: result.session_id, command: result.command });
+        return res.json({ frame: result.frame, request_id: result.request_id, session_id: result.session_id,
+            command: result.command, cantidad_esperada: result.cantidad_esperada });
     } catch (error) { return respondError(res, error); }
 }
 
@@ -446,4 +611,14 @@ async function verificarRespuesta(req, res) {
     catch (error) { return respondError(res, error); }
 }
 
-module.exports = { obtenerDashboard, obtenerConfiguracion, guardarConfiguracion, obtenerDispositivo, registrarConteoReal, listarConteos, obtenerConteoDetalle, listarAlertas, marcarAlertaLeida, emitirComando, verificarRespuesta };
+async function sincronizarHora(req, res) {
+    try { return res.json(await clockSync.synchronize(req.user.uid, req.body)); }
+    catch (error) { return respondError(res, error); }
+}
+
+module.exports = {
+    obtenerDashboard, obtenerConfiguracion, guardarConfiguracion, obtenerDispositivo,
+    registrarConteoReal, listarConteos, obtenerConteoDetalle, listarAlertas,
+    marcarAlertaLeida, obtenerContextoConteo, obtenerSesionActiva,
+    emitirComando, verificarRespuesta, sincronizarHora,
+};
