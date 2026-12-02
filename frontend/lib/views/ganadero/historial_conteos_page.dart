@@ -4,11 +4,13 @@ import 'package:provider/provider.dart';
 import '../../core/theme/app_colors.dart';
 import '../../data/models/conteo_model.dart';
 import '../../data/models/alerta_model.dart';
+import '../../data/repositories/ganadero_repository.dart';
 import '../../viewmodels/ganadero_view_model.dart';
 import '../common/bovisense_ui.dart';
-import '../common/session_actions.dart';
 import 'conteo_detalle_page.dart';
 import 'ganadero_nav.dart';
+import 'history_filters.dart';
+import 'global_history_page.dart';
 import 'widgets/ganadero_widgets.dart';
 
 class HistorialConteosPage extends StatefulWidget {
@@ -19,10 +21,12 @@ class HistorialConteosPage extends StatefulWidget {
 }
 
 class _HistorialConteosPageState extends State<HistorialConteosPage> {
+  int _filterRefresh = 0;
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
       final vm = context.read<GanaderoViewModel>();
       await vm.loadHistorial();
       await vm.loadAlertas();
@@ -59,6 +63,7 @@ class _HistorialConteosPageState extends State<HistorialConteosPage> {
   @override
   Widget build(BuildContext context) {
     final vm = context.watch<GanaderoViewModel>();
+    final predio = context.read<GanaderoRepository>().selectedPredio;
     final sorted = [...vm.historial]
       ..sort(
         (a, b) => (b.fechaHoraInicio ?? DateTime(1900)).compareTo(
@@ -76,69 +81,39 @@ class _HistorialConteosPageState extends State<HistorialConteosPage> {
         alertas.where((alerta) => !alerta.leida).length;
 
     return Scaffold(
-      appBar: AppTopBar(
-        titleText: 'Historial',
-        actions: const [SessionActionsMenu()],
+      appBar: PredioTopBar(
+        context: context,
+        section: 'Historial',
+        predioName: (predio?['nombre'] ?? 'Predio').toString(),
       ),
       bottomNavigationBar: GanaderoBottomNavBar(
-        currentIndex: 3,
+        currentIndex: 2,
         onTap: (index) {
-          if (index == 3) return;
+          if (index == 2) return;
           goToGanaderoTab(context, index);
         },
       ),
       body: RefreshIndicator(
         onRefresh: () async {
+          setState(() => _filterRefresh++);
           await vm.loadHistorial();
           await vm.loadAlertas();
           await vm.loadDashboard();
         },
         child: ListView(
+          key: const PageStorageKey('Historial-scroll'),
           padding: const EdgeInsets.all(16),
           children: [
-            const SectionTitle(text: 'Alertas'),
-            if (vm.isLoadingAlertas && alertas.isEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 20),
-                child: Center(
-                  child: Semantics(
-                    label: 'Cargando alertas',
-                    child: const SizedBox(
-                      width: 24,
-                      height: 24,
-                      child: CircularProgressIndicator(strokeWidth: 2.4),
-                    ),
-                  ),
-                ),
-              )
-            else if (alertas.isEmpty)
-              const EmptyState(
-                icon: Icons.notifications_none_rounded,
-                title: 'Sin alertas',
-                description: 'Tus conteos coinciden con lo esperado.',
-              )
-            else
-              ...alertas.map(
-                (AlertaModel alerta) => Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: AlertItem(
-                    alerta: alerta,
-                    onMarkRead: () => _markAlertRead(vm, alerta.id),
-                  ),
-                ),
-              ),
-            if (vm.hasMoreAlertas)
-              TextButton.icon(
-                onPressed: vm.isLoadingAlertas
-                    ? null
-                    : () => vm.loadAlertas(more: true),
-                icon: const Icon(Icons.expand_more_rounded),
-                label: Text(
-                  vm.isLoadingAlertas ? 'Cargando...' : 'Cargar más alertas',
-                ),
-              ),
-            const SizedBox(height: 16),
+            Text(
+              'Historial del predio',
+              style: Theme.of(context).textTheme.headlineSmall,
+            ),
+            const SizedBox(height: 12),
             const SectionTitle(text: 'Conteos'),
+            HistoryFilters(
+              key: ValueKey('history-scope-${predio?['id']}-$_filterRefresh'),
+            ),
+            const SizedBox(height: 12),
             if (vm.isLoadingHistorial && sorted.isEmpty)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 30),
@@ -153,11 +128,17 @@ class _HistorialConteosPageState extends State<HistorialConteosPage> {
                   ),
                 ),
               )
-            else if (sorted.isEmpty)
-              const EmptyState(
+            else if (sorted.isEmpty && vm.errorMessage == null)
+              EmptyState(
                 icon: Icons.history_rounded,
-                title: 'Todavía no hay conteos registrados',
-                description: 'Realiza tu primer conteo para verlo aquí.',
+                title: 'Sin conteos en esta selección',
+                description:
+                    'Cambia los filtros o realiza un conteo en este predio.',
+                action: OutlinedButton.icon(
+                  onPressed: () => goToGanaderoTab(context, 1),
+                  icon: const Icon(Icons.play_circle_outline_rounded),
+                  label: const Text('Ir a Conteo'),
+                ),
               )
             else
               ...sorted.map(
@@ -176,7 +157,7 @@ class _HistorialConteosPageState extends State<HistorialConteosPage> {
                     : () => vm.loadHistorial(more: true),
                 icon: const Icon(Icons.expand_more_rounded),
                 label: Text(
-                  vm.isLoadingHistorial ? 'Cargando...' : 'Cargar mas conteos',
+                  vm.isLoadingHistorial ? 'Cargando...' : 'Cargar más conteos',
                 ),
               ),
             const SizedBox(height: 8),
@@ -203,6 +184,58 @@ class _HistorialConteosPageState extends State<HistorialConteosPage> {
                 ],
               ),
             ),
+            const SizedBox(height: 16),
+            ExpansionTile(
+              key: const PageStorageKey('history-alerts'),
+              tilePadding: EdgeInsets.zero,
+              title: const Text('Alertas del predio'),
+              subtitle: Text('$alertasPendientes pendientes'),
+              children: [
+                if (vm.isLoadingAlertas && alertas.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 20),
+                    child: Center(
+                      child: Semantics(
+                        label: 'Cargando alertas',
+                        child: const SizedBox(
+                          width: 24,
+                          height: 24,
+                          child: CircularProgressIndicator(strokeWidth: 2.4),
+                        ),
+                      ),
+                    ),
+                  )
+                else if (alertas.isEmpty)
+                  const EmptyState(
+                    icon: Icons.notifications_none_rounded,
+                    title: 'Sin alertas',
+                    description: 'No hay alertas registradas para este predio.',
+                  )
+                else
+                  ...alertas.map(
+                    (AlertaModel alerta) => Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: AlertItem(
+                        alerta: alerta,
+                        onMarkRead: () => _markAlertRead(vm, alerta.id),
+                      ),
+                    ),
+                  ),
+                if (vm.hasMoreAlertas)
+                  TextButton.icon(
+                    onPressed: vm.isLoadingAlertas
+                        ? null
+                        : () => vm.loadAlertas(more: true),
+                    icon: const Icon(Icons.expand_more_rounded),
+                    label: Text(
+                      vm.isLoadingAlertas
+                          ? 'Cargando...'
+                          : 'Cargar más alertas',
+                    ),
+                  ),
+                const SizedBox(height: 16),
+              ],
+            ),
             if (vm.errorMessage != null) ...[
               const SizedBox(height: 10),
               StatusBanner(
@@ -210,6 +243,13 @@ class _HistorialConteosPageState extends State<HistorialConteosPage> {
                 tone: StatusBannerTone.error,
               ),
             ],
+            const SizedBox(height: 24),
+            const Divider(),
+            TextButton.icon(
+              onPressed: () => openGlobalHistory(context),
+              icon: const Icon(Icons.history_rounded),
+              label: const Text('Historial anterior / todos'),
+            ),
           ],
         ),
       ),

@@ -39,13 +39,27 @@ async function account(uid, rol = 'usuario') {
 }
 
 async function call(path, token = userToken, method = 'GET', data) {
+    // Existing IoT journeys now use explicit plot/inventory fixtures.
+    if (path === '/api/ganadero/iot/comandos' && data?.command === 'INICIARCONTEO' && !data.predio_id) data = { ...data, predio_id: 'plot-test' };
     const response = await fetch(base + path, {
         method,
         headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
         ...(data === undefined ? {} : { body: JSON.stringify(data) }),
     });
-    return { status: response.status, body: await response.json() };
+    const result = { status: response.status, body: await response.json() };
+    if (path === '/api/ganadero/configuracion' && method === 'PUT' && response.ok) {
+        const { uid } = await auth.verifyIdToken(token);
+        const finca = db.doc(`Usuarios/${uid}/Fincas/general`);
+        const batch = db.batch();
+        batch.set(finca, { nombre: data.nombre_finca });
+        batch.set(finca.collection('Predios').doc('plot-test'), { nombre: 'Predio de prueba', municipio: 'Local', superficie_ha: 10, uso: 'rotacion', archivado: false });
+        batch.set(finca.collection('Tropas').doc('herd-test'), { nombre: 'Tropa de prueba' });
+        batch.set(finca.collection('Existencias').doc('plot-test_herd-test'), { predio_id: 'plot-test', tropa_id: 'herd-test', cantidad: data.cantidad_esperada });
+        await batch.commit();
+    }
+    return result;
 }
+
 
 // Igual que response_frame() de la Jetson: completed solo existe en estados finales.
 function signResponse(requestId, session, status, count, completedAt = null, stampOverride = null) {
@@ -96,6 +110,27 @@ after(async () => {
     await db.terminate();
     const { deleteApp, getApp } = require('firebase-admin/app');
     await deleteApp(getApp());
+});
+
+test('automatic time bootstrap is authenticated, owner scoped and independent of counting', async () => {
+    const path = '/api/ganadero/iot/sincronizacion';
+    const id = requestId();
+    assert.equal((await call(path, null, 'POST', { action: 'begin', request_id: id })).status, 401);
+    assert.equal((await call(path, adminToken, 'POST', { action: 'begin', request_id: id })).status, 403);
+    const begin = await call(path, userToken, 'POST', { action: 'begin', request_id: id });
+    assert.equal(begin.status, 200);
+    assert.equal((await call(path, otherToken, 'POST', { action: 'begin', request_id: id })).status, 403);
+    const tag = begin.body.device_tag, nonce = requestId();
+    const payload = `B1|${id}|${tag}|${nonce}`;
+    const grant = await call(path, userToken, 'POST', { action: 'grant', frame: `${payload}|${sign(payload)}` });
+    assert.equal(grant.status, 200);
+    const stamp = Date.now();
+    const ack = `K1|${id}|${tag}|${nonce}|OK|${stamp}`;
+    const verified = await call(path, userToken, 'POST', { action: 'verify', frame: `${ack}|${sign(ack)}` });
+    assert.equal(verified.status, 200);
+    assert.equal(verified.body.synchronized, true);
+    assert.equal((await db.doc(`IotSessions/${id}`).get()).exists, false);
+    assert.equal((await db.doc(`IotCommands/${id}`).get()).exists, false);
 });
 
 test('health, authentication, roles and pagination', async () => {
@@ -568,4 +603,133 @@ test('user operations serialize cedulas, survive SMTP failure and delete childre
     await service.execute(winner, 'delete', null, 'admin-test');
     assert.equal((await db.doc(`Usuarios/${winner}/Conteos/child`).get()).exists, false);
     assert.equal((await db.doc(`CedulasUsuarios/${data.cedula_identidad}`).get()).exists, false);
+});
+
+test('real Firestore transactions protect occupancy and sale before full transfer', async () => {
+    const token = await account('occupancy-flow-test');
+    await call('/api/ganadero/finca', token, 'PUT', { nombre: 'Cupos' });
+    const createPlot = async nombre => (await call('/api/ganadero/predios', token, 'POST', { nombre, municipio: 'Local', superficie_ha: 10, uso: 'mixto', max_tropas: 1 })).body.predio;
+    const a = await createPlot('A');
+    const b = await createPlot('B');
+    const t1 = (await call('/api/ganadero/tropas', token, 'POST', { nombre: 'Uno' })).body.tropa;
+    const t2 = (await call('/api/ganadero/tropas', token, 'POST', { nombre: 'Dos' })).body.tropa;
+    const move = input => call('/api/ganadero/movimientos', token, 'POST', { request_id: requestId(), tipo: 'compra', predio_id: a.id, cantidad: 80, motivo: 'Prueba de ocupación', ...input });
+    const results = await Promise.all([move({ tropa_id: t1.id }), move({ tropa_id: t2.id })]);
+    assert.deepEqual(results.map(r => r.status).sort(), [201, 409]);
+    const stocks = (await call('/api/ganadero/existencias', token)).body.existencias;
+    assert.equal(stocks.filter(s => s.cantidad > 0).length, 1);
+    const winner = stocks.find(s => s.cantidad > 0).tropa_id;
+    const other = winner === t1.id ? t2.id : t1.id;
+    assert.equal((await move({ tipo: 'traslado', tropa_id: winner, destino_id: b.id, cantidad: 30 })).status, 409);
+    assert.equal((await move({ tipo: 'venta', tropa_id: winner, cantidad: 30 })).status, 201);
+    assert.equal((await move({ tipo: 'traslado', tropa_id: winner, destino_id: b.id, cantidad: 50 })).status, 201);
+    const after = (await call('/api/ganadero/existencias', token)).body.existencias;
+    assert.equal(after.find(s => s.predio_id === a.id && s.tropa_id === winner).cantidad, 0);
+    assert.equal(after.find(s => s.predio_id === b.id && s.tropa_id === winner).cantidad, 50);
+    assert.equal((await move({ predio_id: b.id, tropa_id: other, cantidad: 1 })).status, 409);
+    assert.equal((await move({ predio_id: b.id, tropa_id: winner, cantidad: 1 })).status, 201);
+    assert.equal((await call(`/api/ganadero/predios/${b.id}`, token, 'PUT', { max_tropas: 2 })).status, 200);
+    assert.equal((await move({ predio_id: b.id, tropa_id: other, cantidad: 1 })).status, 201);
+    assert.equal((await call(`/api/ganadero/predios/${b.id}`, token, 'PUT', { max_tropas: 1 })).status, 409);
+});
+
+test('engorda selection allows partial one-slot transfers and forbids purchases and births', async () => {
+    const token = await account('fattening-selection-test');
+    await call('/api/ganadero/finca', token, 'PUT', { nombre: 'Selección para engorda' });
+    const plot = async (nombre, uso) => (await call('/api/ganadero/predios', token, 'POST',
+        { nombre, municipio: 'Local', superficie_ha: 10, uso, max_tropas: 1 })).body.predio;
+    const source = await plot('Rotación', 'rotacion');
+    const dest = await plot('Terminación', 'engorda');
+    const general = (await call('/api/ganadero/tropas', token, 'POST', { nombre: 'General', tipo: 'general' })).body.tropa;
+    const engorda = (await call('/api/ganadero/tropas', token, 'POST', { nombre: 'Engorda', tipo: 'engorda' })).body.tropa;
+    const move = body => call('/api/ganadero/movimientos', token, 'POST', { request_id: requestId(), ...body });
+    assert.equal((await move({ tipo: 'inicial', predio_id: source.id, tropa_id: general.id, cantidad: 80 })).status, 201);
+    const selection = { request_id: requestId(), tipo: 'traslado', predio_id: source.id,
+        destino_id: dest.id, tropa_id: general.id, tropa_destino_id: engorda.id, cantidad: 30 };
+    const results = await Promise.all([move(selection), move(selection)]);
+    assert.deepEqual(results.map(result => result.status), [201, 201]);
+    for (const tipo of ['compra', 'nacimiento']) {
+        const rejected = await move({ tipo, predio_id: dest.id, tropa_id: engorda.id, cantidad: 2 });
+        assert.equal(rejected.status, 409);
+    }
+    const stocks = (await call('/api/ganadero/existencias', token)).body.existencias;
+    assert.equal(stocks.find(s => s.predio_id === source.id).cantidad, 50);
+    assert.equal(stocks.find(s => s.predio_id === dest.id).cantidad, 30);
+    assert.equal(stocks.reduce((sum, s) => sum + s.cantidad, 0), 80);
+    assert.equal((await call('/api/ganadero/movimientos', token)).body.movimientos.length, 2);
+});
+
+test('count starts reject empty plots and incompatible assignments before creating an IoT session', async () => {
+    const token = await account('count-assignment-test');
+    const device = db.doc(`IotDevices/${process.env.IOT_DEVICE_ID || 'jetson-01'}`);
+    await device.delete();
+    await call('/api/ganadero/finca', token, 'PUT', { nombre: 'Control de conteo' });
+    const createPlot = async uso => (await call('/api/ganadero/predios', token, 'POST', {
+        nombre: uso, municipio: 'Local', superficie_ha: 10, uso, max_tropas: 2,
+    })).body.predio;
+    const plots = {};
+    for (const uso of ['rotacion', 'engorda', 'mixto']) plots[uso] = await createPlot(uso);
+    const general = (await call('/api/ganadero/tropas', token, 'POST', { nombre: 'General', tipo: 'general' })).body.tropa;
+    const engorda = (await call('/api/ganadero/tropas', token, 'POST', { nombre: 'Engorda', tipo: 'engorda' })).body.tropa;
+    const start = (predio, tropa) => call('/api/ganadero/iot/comandos', token, 'POST', {
+        request_id: requestId(), command: 'INICIARCONTEO', predio_id: predio.id,
+        ...(tropa ? { tropa_id: tropa.id } : {}),
+    });
+    assert.equal((await start(plots.rotacion)).status, 400);
+    const initial = async (predio, tropa) => call('/api/ganadero/movimientos', token, 'POST', {
+        request_id: requestId(), tipo: 'inicial', predio_id: predio.id, tropa_id: tropa.id, cantidad: 12,
+    });
+    for (const [uso, tropa] of [['rotacion', general], ['engorda', engorda], ['mixto', general], ['mixto', engorda]]) {
+        assert.equal((await initial(plots[uso], tropa)).status, 201);
+        const preview = await call(`/api/ganadero/conteo-contexto?predio_id=${plots[uso].id}&tropa_id=${tropa.id}`, token);
+        assert.equal(preview.status, 200);
+        assert.equal(preview.body.contexto.cantidad_esperada, 12);
+    }
+    assert.equal((await start(plots.rotacion, engorda)).status, 409);
+    assert.equal((await start(plots.engorda, general)).status, 409);
+    const wholeMixed = await call(`/api/ganadero/conteo-contexto?predio_id=${plots.mixto.id}`, token);
+    assert.equal(wholeMixed.body.contexto.cantidad_esperada, 24);
+    // Simula un saldo heredado incompatible únicamente en el emulador.
+    const legacy = db.doc(`Usuarios/count-assignment-test/Fincas/general/Existencias/legacy`);
+    await legacy.set({ predio_id: plots.rotacion.id, tropa_id: engorda.id, cantidad: 1 });
+    assert.equal((await start(plots.rotacion)).status, 409);
+    await legacy.update({ cantidad: 0 });
+    assert.equal((await call(`/api/ganadero/conteo-contexto?predio_id=${plots.rotacion.id}`, token)).body.contexto.cantidad_esperada, 12);
+    assert.equal((await device.get()).exists, false);
+    assert.equal((await db.collection('IotSessions').where('uid', '==', 'count-assignment-test').get()).size, 0);
+    assert.equal((await db.collection('IotCommands').where('uid', '==', 'count-assignment-test').get()).size, 0);
+});
+
+test('finca inventory transfer and scoped signed count preserve historical context', async () => {
+    const token = await account('farm-flow-test');
+    await db.collection('IotDevices').doc(process.env.IOT_DEVICE_ID || 'jetson-01').delete();
+    assert.equal((await call('/api/ganadero/finca', token, 'PUT', { nombre: 'Finca del recorrido' })).status, 200);
+    const plot = async nombre => (await call('/api/ganadero/predios', token, 'POST', { nombre, municipio: 'San Carlos', superficie_ha: 12.5, uso: 'mixto', max_tropas: 2 })).body.predio;
+    const north = await plot('Norte');
+    const south = await plot('Sur');
+    const herd = (await call('/api/ganadero/tropas', token, 'POST', { nombre: 'Tropa A' })).body.tropa;
+    const move = { request_id: requestId(), tipo: 'inicial', tropa_id: herd.id, predio_id: north.id, cantidad: 80, motivo: 'Existencia inicial confirmada' };
+    assert.equal((await call('/api/ganadero/movimientos', token, 'POST', move)).status, 201);
+    assert.equal((await call('/api/ganadero/movimientos', token, 'POST', move)).status, 201);
+    assert.equal((await call('/api/ganadero/movimientos', token, 'POST', { ...move, request_id: requestId(), tipo: 'traslado', destino_id: south.id, cantidad: 30 })).status, 201);
+    const stocks = (await call('/api/ganadero/existencias', token)).body.existencias;
+    assert.equal(stocks.reduce((sum, row) => sum + row.cantidad, 0), 80);
+    assert.equal(stocks.find(row => row.predio_id === south.id).cantidad, 30);
+    assert.equal((await call(`/api/ganadero/predios/${south.id}`, otherToken, 'PUT', { nombre: 'Ajeno' })).status, 404);
+    const start = await issueCommand(token, 'INICIARCONTEO', { predio_id: south.id, tropa_id: herd.id, lugar_paso: 'Portón' });
+    assert.equal(start.cantidad_esperada, 30);
+    assert.equal((await call('/api/ganadero/movimientos', token, 'POST', { ...move, request_id: requestId(), tipo: 'venta', predio_id: south.id, cantidad: 1 })).status, 409);
+    await call(`/api/ganadero/predios/${south.id}`, token, 'PUT', { nombre: 'Sur renombrado' });
+    const stop = await issueCommand(token, 'DETENERCONTEO', { session_id: start.session_id });
+    const proof = signResponse(stop.request_id, start.session_id, 'STOPPED', 28).frame;
+    await verifyFrame(token, proof);
+    const saved = await call('/api/ganadero/conteos', token, 'POST', { session_id: start.session_id, proof, observaciones: 'Dos animales no transitaron' });
+    assert.equal(saved.status, 201);
+    assert.equal(saved.body.conteo.nombre_predio, 'Sur');
+    assert.equal(saved.body.conteo.cantidad_esperada, 30);
+    assert.equal(saved.body.conteo.diferencia, -2);
+    assert.equal(saved.body.conteo.observaciones, 'Dos animales no transitaron');
+    assert.equal((await call(`/api/ganadero/conteos?predio_id=${north.id}`, token)).body.conteos.length, 0);
+    assert.equal((await call(`/api/ganadero/conteos?predio_id=${south.id}`, token)).body.conteos.length, 1);
+    assert.equal((await call('/api/ganadero/existencias', token)).body.existencias.find(row => row.predio_id === south.id).cantidad, 30);
 });

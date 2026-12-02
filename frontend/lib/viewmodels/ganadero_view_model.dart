@@ -57,6 +57,8 @@ class GanaderoViewModel extends SessionNotifier {
   bool get hasMoreAlertas => _repository.alertasCursor != null;
   Future<void> loadHistorial({bool more = false}) async {
     if (disposed || _isLoadingHistorial || (more && !hasMoreHistorial)) return;
+    final scope = _repository.scopedPath('conteos');
+    var reload = false;
     try {
       _isLoadingHistorial = true;
       _errorMessage = null;
@@ -65,13 +67,24 @@ class GanaderoViewModel extends SessionNotifier {
       final items = await _repository.listarConteos(
         cursor: more ? _repository.conteosCursor : null,
       );
-      _historial = more ? [..._historial, ...items] : items;
+      if (scope != _repository.scopedPath('conteos')) {
+        reload = true;
+        _repository.conteosCursor = null;
+      } else if (!disposed) {
+        _historial = more ? [..._historial, ...items] : items;
+      }
     } catch (e) {
-      _errorMessage = e.toString().replaceFirst('Exception: ', '');
+      if (scope != _repository.scopedPath('conteos')) {
+        reload = true;
+        _repository.conteosCursor = null;
+      } else {
+        _errorMessage = e.toString().replaceFirst('Exception: ', '');
+      }
     } finally {
       _isLoadingHistorial = false;
       notifyListeners();
     }
+    if (reload && !disposed) await loadHistorial();
   }
 
   Future<void> loadAlertas({bool more = false}) async {

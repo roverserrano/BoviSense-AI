@@ -87,6 +87,10 @@ forma parte del job C++ de transporte.
 
 ## Secuencia de aceptacion en dispositivos — pendiente
 
+La pantalla LCD 16x2 y los archivos que deben acompanar al sketch se describen
+en [pantalla-lcd.md](pantalla-lcd.md). Validar tambien sus mensajes, ausencia
+de parpadeo y continuidad de BLE/LoRa con la pantalla desconectada.
+
 El operador debe cargar la version revisada del sketch con su header y
 actualizar app/backend/Jetson coherentemente. Esta mejora no cargo firmware,
 no reinicio servicios y no transmitio ordenes fisicas.

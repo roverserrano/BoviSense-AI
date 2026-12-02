@@ -120,7 +120,7 @@ class _ConfiguracionSistemaPageState extends State<ConfiguracionSistemaPage> {
         actions: const [SessionActionsMenu()],
       ),
       bottomNavigationBar: GanaderoBottomNavBar(
-        currentIndex: 1,
+        currentIndex: 3,
         onTap: (index) {
           if (index == 1) return;
           goToGanaderoTab(context, index);

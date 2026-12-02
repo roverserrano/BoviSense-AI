@@ -13,6 +13,8 @@ el protocolo de conteo con la Jetson.
   comandos/respuestas IoT firmados (`C1`/`R1`, HMAC-SHA256).
 - Verificación de la prueba final de conteo antes de guardarlo: nunca se acepta
   una cantidad inventada por el cliente.
+- Sincronizacion UTC firmada: `POST /api/ganadero/iot/sincronizacion`, sin
+  crear sesiones ni modificar inventario.
 - Salud del servicio en `/health` (200 solo si Auth y Firestore responden,
   cacheado 15 s).
 
@@ -61,6 +63,10 @@ Auth/Firestore no responden.
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | Envío del correo de activación. |
 
 Los valores reales viven en el `.env` local y nunca deben commitearse.
+
+Para la sincronizacion automatica, `IOT_DEVICE_ID` debe coincidir con Jetson y
+el reloj del servidor debe estar sincronizado por el hosting/NTP. Contrato y
+despliegue: [sincronizacion horaria](../comunicacion-iot/docs/sincronizacion-horaria.md).
 
 ## Pruebas
 

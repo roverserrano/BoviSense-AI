@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../../core/theme/app_colors.dart';
@@ -106,6 +107,17 @@ class HistoryItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final diff = conteo.diferencia;
+    final shortId = conteo.id.length > 8
+        ? conteo.id.substring(0, 8)
+        : conteo.id;
+    final nombreTropa = conteo.contexto['tropa_nombre']?.toString().trim();
+    final scopeLabel = nombreTropa?.isNotEmpty == true
+        ? nombreTropa!
+        : conteo.contexto['tropa_id'] != null
+        ? 'Tropa sin nombre registrado'
+        : conteo.contexto['predio_id'] != null
+        ? 'Todo el predio'
+        : 'Histórico anterior · sin alcance registrado';
     final Color color;
     final String status;
 
@@ -134,11 +146,7 @@ class HistoryItem extends StatelessWidget {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  // El modelo no tiene lote: se muestra el estado real del
-                  // conteo, no un texto genérico.
-                  conteo.estadoConteo.trim().isEmpty
-                      ? 'Conteo'
-                      : _capitalize(conteo.estadoConteo),
+                  conteo.nombrePredio,
                   style: const TextStyle(
                     fontSize: 14.5,
                     height: 1.25,
@@ -147,8 +155,15 @@ class HistoryItem extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 4),
+                Text(scopeLabel, style: AppTypography.caption),
+                const SizedBox(height: 4),
                 Text(
-                  'Real ${conteo.cantidadDetectada} / Esperado ${conteo.cantidadEsperada}',
+                  'Detectado ${conteo.cantidadDetectada} · Declarado ${conteo.cantidadEsperada}',
+                  style: AppTypography.caption,
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '${conteo.fechaGuardado != null ? 'Guardado' : 'Histórico anterior'} · #$shortId',
                   style: AppTypography.caption,
                 ),
               ],
@@ -176,12 +191,6 @@ class HistoryItem extends StatelessWidget {
       ),
     );
   }
-}
-
-String _capitalize(String value) {
-  final text = value.trim();
-  if (text.isEmpty) return text;
-  return text[0].toUpperCase() + text.substring(1);
 }
 
 /// Paso del flujo de conteo con estado visual y acción opcional.
@@ -325,6 +334,127 @@ class StepFlowItem extends StatelessWidget {
 }
 
 /// Resultado del conteo: número protagonista y métricas de comparación.
+/// Distingue el último acumulado válido de un dato ausente o desactualizado.
+class LiveCountCard extends StatefulWidget {
+  const LiveCountCard({
+    super.key,
+    required this.value,
+    required this.expected,
+    required this.receivedAt,
+    required this.connected,
+    this.warning,
+    this.onConsult,
+  });
+  final int? value;
+  final int expected;
+  final DateTime? receivedAt;
+  final bool connected;
+  final String? warning;
+  final VoidCallback? onConsult;
+  @override
+  State<LiveCountCard> createState() => _LiveCountCardState();
+}
+
+class _LiveCountCardState extends State<LiveCountCard>
+    with WidgetsBindingObserver {
+  Timer? _timer;
+  bool _foreground = true;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncTimer();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+    _syncTimer();
+  }
+
+  void _syncTimer() {
+    if (!_foreground || !TickerMode.of(context)) {
+      _timer?.cancel();
+      _timer = null;
+      return;
+    }
+    _timer ??= Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final age = widget.receivedAt == null
+        ? null
+        : DateTime.now()
+              .difference(widget.receivedAt!)
+              .inSeconds
+              .clamp(0, 864000);
+    final stale = !widget.connected || age == null || age > 20;
+    return BoviCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Acumulado provisional',
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
+          const SizedBox(height: 8),
+          Text(
+            widget.value?.toString() ?? '—',
+            key: const Key('live-count-value'),
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.displayLarge,
+          ),
+          Text(
+            widget.value == null
+                ? 'Esperando primer dato válido'
+                : 'bovinos contabilizados',
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 16),
+          Text('Cantidad declarada: ${widget.expected} cabezas'),
+          const SizedBox(height: 8),
+          if (stale && widget.value != null)
+            const Text(
+              'Sin actualización reciente. Se conserva el último acumulado.',
+              style: TextStyle(color: AppColors.warning),
+            ),
+          if (widget.warning != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                widget.warning!,
+                style: const TextStyle(color: AppColors.error),
+              ),
+            ),
+          if (stale || widget.warning != null)
+            TextButton.icon(
+              onPressed: widget.onConsult,
+              icon: const Icon(Icons.refresh_rounded),
+              label: const Text('Consultar estado'),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 class ResultHero extends StatelessWidget {
   const ResultHero({
     super.key,
@@ -393,37 +523,66 @@ class ResultHero extends StatelessWidget {
   }
 }
 
-/// Navegación inferior del ganadero (4 destinos).
+/// Navegación compartida de la finca y del espacio de trabajo del predio.
 class GanaderoBottomNavBar extends StatelessWidget {
   const GanaderoBottomNavBar({
     super.key,
     required this.currentIndex,
     required this.onTap,
-  });
+  }) : _finca = false;
+
+  const GanaderoBottomNavBar.finca({
+    super.key,
+    required this.currentIndex,
+    required this.onTap,
+  }) : _finca = true;
 
   final int currentIndex;
   final ValueChanged<int> onTap;
+  final bool _finca;
 
   @override
   Widget build(BuildContext context) {
-    const items = [
-      (
-        icon: Icons.home_outlined,
-        activeIcon: Icons.home_rounded,
-        label: 'Inicio',
-      ),
-      (icon: Icons.map_outlined, activeIcon: Icons.map_rounded, label: 'Finca'),
-      (
-        icon: Icons.play_circle_outline_rounded,
-        activeIcon: Icons.play_circle_rounded,
-        label: 'Conteo',
-      ),
-      (
-        icon: Icons.history_rounded,
-        activeIcon: Icons.history_rounded,
-        label: 'Historial',
-      ),
-    ];
+    final items = _finca
+        ? const [
+            (
+              icon: Icons.map_outlined,
+              activeIcon: Icons.map_rounded,
+              label: 'Predios',
+            ),
+            (
+              icon: Icons.pets_outlined,
+              activeIcon: Icons.pets_rounded,
+              label: 'Tropas',
+            ),
+            (
+              icon: Icons.swap_horiz_rounded,
+              activeIcon: Icons.swap_horiz_rounded,
+              label: 'Movimientos',
+            ),
+          ]
+        : const [
+            (
+              icon: Icons.home_outlined,
+              activeIcon: Icons.home_rounded,
+              label: 'Resumen',
+            ),
+            (
+              icon: Icons.play_circle_outline_rounded,
+              activeIcon: Icons.play_circle_rounded,
+              label: 'Conteo',
+            ),
+            (
+              icon: Icons.history_rounded,
+              activeIcon: Icons.history_rounded,
+              label: 'Historial',
+            ),
+            (
+              icon: Icons.map_outlined,
+              activeIcon: Icons.map_rounded,
+              label: 'Predio',
+            ),
+          ];
 
     return SafeArea(
       top: false,

@@ -1,5 +1,9 @@
 # Protocolo LoRa (vigente)
 
+Antes del conteo, la app transporta el intercambio horario autenticado
+A1/B1/F1/K1. Complementa C1/R1 sin cambiar sus comandos ni el resultado:
+[sincronizacion UTC automatica](sincronizacion-horaria.md).
+
 ## Configuracion de radio
 
 | Parametro | Valor |

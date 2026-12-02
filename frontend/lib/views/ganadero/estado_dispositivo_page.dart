@@ -3,10 +3,11 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/theme/app_colors.dart';
+import '../../data/repositories/ganadero_repository.dart';
 import '../../data/services/esp32_ble_bridge_service.dart';
 import '../../viewmodels/ganadero_view_model.dart';
 import '../common/bovisense_ui.dart';
-import '../common/session_actions.dart';
+import 'count_scope_selector.dart';
 import 'ganadero_nav.dart';
 import 'widgets/ganadero_widgets.dart';
 
@@ -25,12 +26,14 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
   bool _isStopping = false;
   bool _isRefreshingCount = false;
   bool _lastCountSaved = false;
+  int? _expectedPreview;
   String? _bridgeError;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       context.read<GanaderoViewModel>().loadDashboard();
     });
   }
@@ -42,6 +45,7 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
 
     try {
       await bridge.scanAndConnect();
+      if (bridge.hasUnresolvedCount) bridge.resumePolling();
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -130,6 +134,14 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
     String command,
   ) async {
     if (command == 'INICIARCONTEO') {
+      if (_isSendingCommand) return;
+      if (_expectedPreview == null || _expectedPreview! <= 0) {
+        setState(
+          () => _bridgeError =
+              'Comprueba las tropas asignadas y sus existencias antes de iniciar el conteo.',
+        );
+        return;
+      }
       setState(() => _lastCountSaved = false);
     }
     await _sendCommand(bridge, command);
@@ -164,9 +176,44 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
   /// Detener solo se marca como "Deteniendo..." cuando lo pide el usuario.
   /// El sondeo automatico no debe cambiar el texto de los botones.
   Future<void> _stopCounting(Esp32BleBridgeService bridge) async {
-    setState(() => _isStopping = true);
+    if (_isStopping) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('¿Finalizar el conteo?'),
+        content: const Text(
+          'Finaliza cuando haya terminado el paso de los animales. Después podrás revisar y guardar el resultado.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Continuar contando'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Finalizar conteo'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true ||
+        !mounted ||
+        bridge.latestCountStatus?.finalResult == true) {
+      return;
+    }
+    setState(() {
+      _isStopping = true;
+      _bridgeError = null;
+    });
     try {
-      await _sendCommand(bridge, 'DETENERCONTEO');
+      await bridge.stopCounting();
+    } catch (_) {
+      if (mounted) {
+        setState(
+          () => _bridgeError =
+              'No se confirmó la finalización. Consulta el estado antes de salir o iniciar otro conteo.',
+        );
+      }
     } finally {
       if (mounted) setState(() => _isStopping = false);
     }
@@ -201,12 +248,15 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
     Esp32BleBridgeService bridge,
     JetsonCountSnapshot? countStatus,
   ) async {
-    if (_isSavingResult || countStatus == null || !countStatus.finalResult) {
+    if (_isSavingResult ||
+        bridge.countWarning != null ||
+        countStatus == null ||
+        !countStatus.finalResult) {
       return;
     }
 
     final countValue = int.tryParse(countStatus.count);
-    if (countValue == null) {
+    if (countValue == null || countStatus.proof?.isNotEmpty != true) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('No hay un resultado válido para guardar.'),
@@ -253,7 +303,7 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
     // secuencia de un conteo nuevo, no el resultado ya guardado.
     bridge.resetCountSession();
     vm.clearError();
-    goToGanaderoTab(context, 3);
+    goToGanaderoTab(context, 2);
   }
 
   @override
@@ -263,31 +313,95 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
     final countStatus = bridge.latestCountStatus;
 
     final connectionError = _hasConnectionError(bridge);
-    final running = countStatus?.running == true || countStatus?.busy == true;
+    final running =
+        countStatus?.running == true ||
+        countStatus?.busy == true ||
+        (bridge.hasUnresolvedCount &&
+            countStatus?.finalResult != true &&
+            countStatus?.failed != true);
     final hasResult = countStatus?.finalResult == true;
     final countFailed = countStatus?.failed == true;
 
+    final predio = context.read<GanaderoRepository>().selectedPredio;
+    final predioName = (predio?['nombre'] ?? 'Predio').toString();
     return Scaffold(
-      appBar: AppTopBar(
-        titleText: 'Conteo',
-        actions: const [SessionActionsMenu()],
+      appBar: PredioTopBar(
+        context: context,
+        section: 'Conteo',
+        predioName: predioName,
       ),
-      bottomNavigationBar: GanaderoBottomNavBar(
-        currentIndex: 2,
-        onTap: (index) {
-          if (index == 2) return;
-          goToGanaderoTab(context, index);
-        },
+      bottomNavigationBar: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (running)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (!bridge.isConnected)
+                    PrimaryButton(
+                      label: 'Reconectar para recuperar',
+                      onPressed: bridge.isBusy
+                          ? null
+                          : () => _connectBridge(bridge),
+                    )
+                  else
+                    PrimaryButton(
+                      label: _isStopping
+                          ? 'Finalizando…'
+                          : bridge.finalizationPending
+                          ? 'Reintentar finalización'
+                          : 'Finalizar conteo',
+                      onPressed: _isStopping
+                          ? null
+                          : () => _stopCounting(bridge),
+                      isLoading: _isStopping,
+                    ),
+                  if (bridge.finalizationPending && bridge.isConnected)
+                    TextButton(
+                      onPressed: bridge.isSending || _isRefreshingCount
+                          ? null
+                          : () => _refreshCount(bridge),
+                      child: Text(
+                        _isRefreshingCount
+                            ? 'Consultando…'
+                            : 'Consultar finalización',
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          GanaderoBottomNavBar(
+            currentIndex: 1,
+            onTap: (index) {
+              if (index != 1) goToGanaderoTab(context, index);
+            },
+          ),
+        ],
       ),
       body: ListView(
+        key: const PageStorageKey('conteo-scroll'),
         padding: const EdgeInsets.all(16),
         children: [
-          if (connectionError)
-            _buildConnectionErrorState(bridge)
-          else if (running)
+          CountScopeSelector(
+            key: ValueKey(
+              'count-scope-${context.read<GanaderoRepository>().selectedPredio?['id']}-$hasResult',
+            ),
+            locked:
+                running || bridge.isBusy || bridge.isSending || _isSavingResult,
+            hasResult: hasResult,
+            onExpectedChanged: (value) {
+              if (mounted) setState(() => _expectedPreview = value);
+            },
+          ),
+          if (running)
             _buildRunningState(bridge, countStatus)
           else if (hasResult)
             _buildResultState(vm, bridge, countStatus)
+          else if (connectionError)
+            _buildConnectionErrorState(bridge)
           else if (countFailed)
             _buildCountErrorState(bridge, countStatus)
           else
@@ -327,20 +441,20 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
         children: [
           const StatusBar(
             status: SimpleStatusType.pending,
-            label: 'Falta configurar tu finca',
-            subtitle: 'Necesitamos el nombre y la cantidad esperada de ganado.',
+            label: 'Revisa el inventario del predio',
+            subtitle: 'Registra las existencias antes de iniciar un conteo.',
           ),
           const SizedBox(height: 14),
           const AlertCard(
-            title: 'Sin los datos de la finca no se puede contar',
+            title: 'Faltan las existencias del predio',
             description:
-                'El conteo compara los animales detectados con la cantidad esperada que registres aquí.',
+                'Vuelve a tu finca y registra el ganado del predio o de la tropa que vas a contar.',
             status: SimpleStatusType.pending,
           ),
           const SizedBox(height: 12),
           PrimaryButton(
-            label: 'Configurar finca',
-            onPressed: () => goToGanaderoTab(context, 1),
+            label: 'Ver predio',
+            onPressed: () => goToGanaderoTab(context, 3),
           ),
           const SizedBox(height: 12),
           TechnicalDetails(
@@ -359,21 +473,32 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
         countStatus?.finalResult == true;
 
     final step2Active = connected && !reviewed;
-    final step3Active = connected && reviewed && !started;
+    final hasExpected = _expectedPreview != null && _expectedPreview! > 0;
+    final step3Active = connected && reviewed && !started && hasExpected;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         StatusBar(
-          status: _lastCountSaved
+          status: connected && reviewed || _lastCountSaved
               ? SimpleStatusType.ready
               : SimpleStatusType.pending,
           label: _lastCountSaved
               ? 'Listo para un conteo nuevo'
-              : 'Conecta el equipo',
+              : !connected
+              ? 'Paso 1 · Conectar equipo'
+              : !reviewed
+              ? 'Paso 2 · Revisar estado'
+              : 'Paso 3 · Iniciar conteo',
           subtitle: _lastCountSaved
               ? 'El conteo anterior ya se guardó en el historial.'
-              : 'Acerca el teléfono al equipo y revisa estado.',
+              : !connected
+              ? 'Acerca el teléfono al equipo para conectarlo.'
+              : !reviewed
+              ? 'Comprueba que el prototipo responde antes de contar.'
+              : hasExpected
+              ? 'Confirma el ganado seleccionado e inicia cuando estés listo.'
+              : 'Registra existencias en este predio antes de iniciar.',
         ),
         if (_lastCountSaved) ...[
           const SizedBox(height: 12),
@@ -385,6 +510,8 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
           ),
         ],
         const SizedBox(height: 14),
+        _buildDynamicPrimaryAction(bridge, reviewed, started),
+        const SizedBox(height: 20),
         const SectionTitle(text: 'Flujo de conexión y conteo'),
         StepFlowItem(
           title: '1. Conectar equipo',
@@ -415,13 +542,19 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
           title: '3. Iniciar conteo',
           description: started
               ? 'Conteo iniciado.'
+              : !hasExpected
+              ? 'Declara existencias para este alcance antes de contar.'
               : 'Inicia cuando el equipo esté listo.',
           state: started
               ? StepStateType.completed
               : step3Active
               ? StepStateType.active
               : StepStateType.pending,
-          requiredAction: step3Active ? 'Acción: iniciar' : null,
+          requiredAction: step3Active
+              ? 'Acción: iniciar'
+              : !hasExpected
+              ? 'Faltan existencias declaradas'
+              : null,
           onTap: step3Active && !_isSendingCommand
               ? () => _sendCountCommand(bridge, 'INICIARCONTEO')
               : null,
@@ -438,8 +571,6 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
           description: 'Guarda el resultado final.',
           state: StepStateType.pending,
         ),
-        const SizedBox(height: 14),
-        _buildDynamicPrimaryAction(bridge, reviewed, started),
         const SizedBox(height: 12),
         TechnicalDetails(
           title: 'Detalles técnicos',
@@ -453,52 +584,39 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
     Esp32BleBridgeService bridge,
     JetsonCountSnapshot? countStatus,
   ) {
-    final countValue = int.tryParse(countStatus?.count ?? '0') ?? 0;
-    final expected =
-        context.read<GanaderoViewModel>().configuracion?.cantidadEsperada ?? 0;
-    final diff = countValue - expected;
-
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const StatusBar(
-          status: SimpleStatusType.inProgress,
-          label: 'El conteo está en marcha',
-          subtitle: 'Monitorea el total en tiempo real.',
+        StatusBar(
+          status: bridge.isConnected
+              ? SimpleStatusType.inProgress
+              : SimpleStatusType.pending,
+          label: bridge.finalizationPending
+              ? 'Finalización pendiente de confirmar'
+              : !bridge.isConnected
+              ? 'Conexión interrumpida'
+              : countStatus?.busy == true
+              ? 'Equipo ocupado · consultando estado'
+              : countStatus?.status == 'STARTED'
+              ? 'Inicio confirmado · esperando datos'
+              : 'Conteo en curso',
+          subtitle: bridge.finalizationPending
+              ? 'Recupera el resultado antes de salir del predio.'
+              : 'El acumulado es provisional hasta finalizar el conteo.',
         ),
-        const SizedBox(height: 14),
-        ResultHero(
-          value: countValue,
-          unit: 'animales detectados',
-          expected: expected,
-          diff: diff,
-          status: statusLabel(SimpleStatusType.inProgress),
+        const SizedBox(height: 16),
+        LiveCountCard(
+          value: bridge.lastValidCount,
+          expected: _expectedCount(bridge),
+          receivedAt: bridge.lastCountAt,
+          connected: bridge.isConnected,
+          warning: bridge.countWarning,
+          onConsult:
+              bridge.isSending || !bridge.isConnected || _isRefreshingCount
+              ? null
+              : () => _refreshCount(bridge),
         ),
-        const SizedBox(height: 10),
-        const AlertCard(
-          title: 'En curso',
-          description: 'Puedes detener cuando finalice el paso por el lote.',
-          status: SimpleStatusType.inProgress,
-        ),
-        const SizedBox(height: 12),
-        StopButton(
-          label: _isStopping ? 'Deteniendo...' : 'Detener',
-          onPressed: _isStopping ? null : () => _stopCounting(bridge),
-        ),
-        const SizedBox(height: 10),
-        OutlineActionButton(
-          label: _isRefreshingCount ? 'Consultando...' : 'Actualizar conteo',
-          onPressed: _isRefreshingCount ? null : () => _refreshCount(bridge),
-        ),
-        // Aviso fijo: deja claro que el refresco es automatico y que el cambio
-        // de textos de los botones solo ocurre si el usuario actua.
-        const SizedBox(height: 8),
-        const Text(
-          'El conteo se actualiza solo cada pocos segundos.',
-          textAlign: TextAlign.center,
-          style: TextStyle(fontSize: 11.5, color: AppColors.muted),
-        ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 16),
         TechnicalDetails(
           title: 'Detalles técnicos',
           lines: _technicalLines(bridge),
@@ -513,7 +631,7 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
     JetsonCountSnapshot? countStatus,
   ) {
     final countValue = int.tryParse(countStatus?.count ?? '0') ?? 0;
-    final expected = vm.configuracion?.cantidadEsperada ?? 0;
+    final expected = _expectedCount(bridge);
     final diff = countValue - expected;
 
     return Column(
@@ -532,13 +650,27 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
           diff: diff,
           status: statusLabel(SimpleStatusType.finished),
         ),
+        if (bridge.countWarning != null) ...[
+          const SizedBox(height: 12),
+          StatusBanner(
+            title: 'Resultado requiere revisión',
+            description: bridge.countWarning,
+            tone: StatusBannerTone.error,
+            action: TextButton(
+              onPressed: bridge.isSending || !bridge.isConnected
+                  ? null
+                  : () => _refreshCount(bridge),
+              child: const Text('Consultar resultado'),
+            ),
+          ),
+        ],
         if (diff != 0) ...[
           const SizedBox(height: 10),
           AlertCard(
-            title: diff < 0 ? 'Faltante detectado' : 'Excedente detectado',
+            title: 'Diferencia respecto a lo declarado',
             description: diff < 0
-                ? 'Se detectó un faltante de ${diff.abs()} animales.'
-                : 'Se detectó un excedente de ${diff.abs()} animales.',
+                ? 'Se contabilizaron ${diff.abs()} animales menos que la cantidad declarada.'
+                : 'Se contabilizaron ${diff.abs()} animales más que la cantidad declarada.',
             status: diff < 0
                 ? SimpleStatusType.inProgress
                 : SimpleStatusType.error,
@@ -546,8 +678,8 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
         ],
         const SizedBox(height: 12),
         PrimaryButton(
-          label: _isSavingResult ? 'Guardando...' : 'Guardar',
-          onPressed: _isSavingResult
+          label: _isSavingResult ? 'Guardando...' : 'Guardar resultado',
+          onPressed: _isSavingResult || bridge.countWarning != null
               ? null
               : () => _saveCountResult(vm, bridge, countStatus),
           isLoading: _isSavingResult,
@@ -555,7 +687,13 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
         const SizedBox(height: 10),
         OutlineActionButton(
           label: 'Nuevo conteo',
-          onPressed: () => _confirmRepeatCount(bridge),
+          onPressed:
+              _isSavingResult ||
+                  bridge.isSending ||
+                  _expectedPreview == null ||
+                  _expectedPreview! <= 0
+              ? null
+              : () => _confirmRepeatCount(bridge),
         ),
         const SizedBox(height: 12),
         TechnicalDetails(
@@ -606,7 +744,7 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
         const SizedBox(height: 10),
         OutlineActionButton(
           label: 'Iniciar nuevo conteo',
-          onPressed: busy
+          onPressed: busy || _expectedPreview == null || _expectedPreview! <= 0
               ? null
               : () => _sendCountCommand(bridge, 'INICIARCONTEO'),
         ),
@@ -825,9 +963,14 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
     }
 
     if (!started) {
+      final hasExpected = _expectedPreview != null && _expectedPreview! > 0;
       return PrimaryButton(
-        label: _isSendingCommand ? 'Iniciando...' : 'Iniciar',
-        onPressed: _isSendingCommand
+        label: _isSendingCommand
+            ? 'Iniciando...'
+            : hasExpected
+            ? 'Iniciar'
+            : 'Faltan existencias declaradas',
+        onPressed: _isSendingCommand || !hasExpected
             ? null
             : () => _sendCountCommand(bridge, 'INICIARCONTEO'),
         isLoading: _isSendingCommand,
@@ -849,6 +992,16 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
         bridge.state == Esp32BleBridgeState.adapterOff ||
         bridge.state == Esp32BleBridgeState.disconnected &&
             (bridge.errorMessage?.isNotEmpty == true || _bridgeError != null);
+  }
+
+  int _expectedCount(Esp32BleBridgeService bridge) {
+    // A live session is scoped by its signed ticket, including a selected
+    // tropa. Never compare that session with the whole predio's inventory.
+    if (bridge.latestCountStatus != null) {
+      return bridge.sessionExpectedCount ?? 0;
+    }
+    return context.read<GanaderoViewModel>().configuracion?.cantidadEsperada ??
+        0;
   }
 
   List<String> _technicalLines(Esp32BleBridgeService bridge) {

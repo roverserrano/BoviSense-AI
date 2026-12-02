@@ -95,6 +95,40 @@ class ApiClient {
   Future<dynamic> put(String path, Map<String, dynamic> body) =>
       _request('PUT', path, body);
   Future<dynamic> delete(String path) => _request('DELETE', path);
+  Future<void> upload(String path, List<int> bytes, String mime) async {
+    final uid = _uidProvider();
+    if (_closed || uid == null) throw Exception('Inicia sesión nuevamente.');
+    if (bytes.length > 5 * 1024 * 1024) throw Exception('La foto supera 5 MB.');
+    final token = await _tokenProvider();
+    if (token == null || _uidProvider() != uid) {
+      throw Exception('La sesión ha cambiado.');
+    }
+    final uri = _base.resolve(path);
+    if (uri.origin != _base.origin) throw ArgumentError('Destino no permitido');
+    final abort = Completer<void>();
+    final request =
+        http.AbortableRequest('POST', uri, abortTrigger: abort.future)
+          ..followRedirects = false
+          ..headers.addAll({
+            'Authorization': 'Bearer $token',
+            'Content-Type': mime,
+          })
+          ..bodyBytes = bytes;
+    try {
+      final response = await (() async => http.Response.fromStream(
+        await _client.send(request),
+      ))().timeout(timeout);
+      if (_closed || _uidProvider() != uid) {
+        throw Exception('La sesión ha cambiado.');
+      }
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        final data = jsonDecode(response.body);
+        throw Exception(data['message'] ?? 'No se pudo guardar la fotografía.');
+      }
+    } finally {
+      if (!abort.isCompleted) abort.complete();
+    }
+  }
 
   Future<dynamic> _request(
     String method,

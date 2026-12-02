@@ -1,0 +1,10 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Las fotos de predios se cargan y consultan exclusivamente a través del
+    // backend autenticado. El cliente no recibe acceso directo al bucket.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
