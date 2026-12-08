@@ -7,6 +7,7 @@ const { sign } = require('../src/services/iotProtocol');
 // consultas, desempates y startAfter; no usa Firebase ni servicios externos.
 function harness() {
     const docs = new Map();
+    const reads = [];
     const millis = value => value?.toMillis ? value.toMillis() : value instanceof Date ? value.getTime() : value;
     const snapshot = ref => ({ ref, id: ref.id, exists: docs.has(ref.path), data: () => docs.get(ref.path) });
     const write = (ref, data, merge = false) => {
@@ -35,6 +36,7 @@ function harness() {
         limit: value => collection(path, filters, order, value, after),
         startAfter: (...values) => collection(path, filters, order, cap, values),
         get: async () => {
+            reads.push(path);
             const field = (doc, key) => typeof key === 'string' ? millis(doc.data()[key]) : doc.id;
             const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
             let found = [...docs.keys()]
@@ -126,7 +128,7 @@ function harness() {
         const payload = `R1|${ticket.request_id}|${ticket.session_id}|${status}|${count}|${now}|${['RESULT', 'STOPPED'].includes(status) ? now : '-'}`;
         return `${payload}|${sign(payload)}`;
     };
-    return { docs, farm, call, issue, reply };
+    return { docs, farm, call, issue, reply, reads };
 }
 
 test('saving copies flat immutable context and observations once, including final timestamps', async t => {
@@ -163,9 +165,9 @@ test('saving copies flat immutable context and observations once, including fina
     assert.equal(count.lugar_paso, 'Corral norte');
     assert.equal(count.departamento, 'Beni');
     assert.equal(count.comunidad, 'Comunidad');
-    assert.equal(count.referencia, 'Rio');
-    assert.equal(count.latitud, -14);
-    assert.equal(count.longitud, -65);
+    assert.equal(Object.hasOwn(count, 'referencia'), false);
+    assert.equal(Object.hasOwn(count, 'latitud'), false);
+    assert.equal(Object.hasOwn(count, 'longitud'), false);
     assert.deepEqual(count.tropas_incluidas, ['cria']);
     assert.deepEqual(count.tropas_incluidas_nombres, [{ id: 'cria', nombre: 'Cria', tipo: 'general' }]);
     assert.equal(count.cantidad_esperada, 12);
@@ -296,6 +298,35 @@ test('history and alerts filter before pagination, preserve ties and include leg
     assert.equal(dashboard.body.conteos_recientes.length, 5);
     assert.equal(dashboard.body.configuracion.nombre_finca, 'Finca nueva');
     assert.equal(dashboard.body.configuracion.cantidad_esperada, 12);
+});
+
+test('ultimos conteos agrupa predios, desempata, respeta canonicos y aisla usuarios', async () => {
+    const h = harness();
+    const stamp = Timestamp.fromDate(new Date('2026-11-05T12:00:00Z'));
+    const row = (predio_id, cantidad_detectada, fecha_hora_inicio = stamp) => ({
+        predio_id, cantidad_detectada, fecha_hora_inicio,
+    });
+    h.docs.set('Conteos/legacy', { uid: 'user', ...row('sur', 7) });
+    h.docs.set('Conteos/duplicate', { uid: 'user', ...row('norte', 99) });
+    h.docs.set('Usuarios/user/Conteos/duplicate', row('sur', 8));
+    h.docs.set('Usuarios/user/Conteos/a', row('norte', 0));
+    h.docs.set('Usuarios/user/Conteos/z', row('norte', 12));
+    h.docs.set('Usuarios/user/Conteos/old', row('norte', 50, Timestamp.fromMillis(0)));
+    h.docs.set('Usuarios/user/Conteos/no-context', { cantidad_detectada: 100, fecha_hora_inicio: stamp });
+    h.docs.set('Usuarios/other/Conteos/private', row('norte', 88));
+    h.docs.set('Conteos/foreign', { uid: 'other', ...row('sur', 89) });
+    const result = await h.call('ultimosConteosPorPredio');
+    assert.equal(result.code, 200);
+    assert.deepEqual(h.reads, ['Usuarios/user/Conteos', 'Conteos']);
+    const counts = new Map(result.body.conteos.map(doc => [doc.predio_id, doc]));
+    assert.equal(counts.size, 2);
+    assert.equal(counts.get('norte').id, 'z');
+    assert.equal(counts.get('norte').cantidad_detectada, 12);
+    assert.equal(counts.get('sur').id, 'legacy');
+    assert.equal(counts.get('sur').cantidad_detectada, 7);
+    assert.equal((await h.call('ultimosConteosPorPredio', { uid: 'empty' })).body.conteos.length, 0);
+    assert.deepEqual((await h.call('ultimosConteosPorPredio', { uid: 'other' })).body.conteos
+        .map(doc => doc.cantidad_detectada).sort(), [88, 89]);
 });
 
 test('contexto previo y sesion activa permiten confirmar alcance antes de iniciar', async t => {

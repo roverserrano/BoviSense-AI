@@ -34,8 +34,10 @@ Compras y nacimientos pertenecen a tropas generales. La selección para engorda
 puede ser parcial aun desde un predio de un cupo y conserva el remanente.
 Inventario agregado por tropa y predio, sin identificación individual. Los
 traslados conservan el total; los ajustes necesitan una acción explícita del
-usuario. El conteo no cambia automáticamente el inventario. Fotos propias
-opcionales y comprobantes PDF informativos, sin carácter oficial.
+usuario. El conteo no cambia automáticamente el inventario. El predio conserva
+municipio, departamento, comunidad y observaciones; no registra coordenadas,
+referencia de ubicación ni fotografías. Los comprobantes PDF son informativos,
+sin carácter oficial.
 
 ## Brand Commitments
 

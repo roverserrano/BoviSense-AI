@@ -37,8 +37,10 @@ class GanaderoViewModel extends SessionNotifier {
   bool get isRegisteringCount => _isRegisteringCount;
   String? get errorMessage => _errorMessage;
 
-  Future<void> loadDashboard() async {
-    if (disposed || _isLoadingDashboard) return;
+  Future<void> loadDashboard({bool refresh = true}) async {
+    if (disposed || _isLoadingDashboard || (!refresh && _dashboard != null)) {
+      return;
+    }
     try {
       _isLoadingDashboard = true;
       _errorMessage = null;
@@ -150,9 +152,7 @@ class GanaderoViewModel extends SessionNotifier {
         proof: proof,
         sessionId: sessionId,
       );
-      await loadDashboard();
-      await loadHistorial();
-      await loadAlertas();
+      await Future.wait([loadDashboard(), loadHistorial(), loadAlertas()]);
       return conteo;
     } catch (e) {
       _errorMessage = e.toString().replaceFirst('Exception: ', '');
@@ -174,8 +174,7 @@ class GanaderoViewModel extends SessionNotifier {
       notifyListeners();
 
       await _repository.marcarAlertaLeida(alertaId);
-      await loadDashboard();
-      await loadAlertas();
+      await Future.wait([loadDashboard(), loadAlertas()]);
       return true;
     } catch (e) {
       _errorMessage = e.toString().replaceFirst('Exception: ', '');

@@ -29,7 +29,6 @@ class _GanaderoDashboardPageState extends State<GanaderoDashboardPage> {
       if (!mounted) return;
       final vm = context.read<GanaderoViewModel>();
       await vm.loadDashboard();
-      await vm.loadAlertas();
     });
   }
 
@@ -73,7 +72,6 @@ class _GanaderoDashboardPageState extends State<GanaderoDashboardPage> {
       body: RefreshIndicator(
         onRefresh: () async {
           await vm.loadDashboard();
-          await vm.loadAlertas();
         },
         child: ListView(
           key: const PageStorageKey('Resumen-scroll'),

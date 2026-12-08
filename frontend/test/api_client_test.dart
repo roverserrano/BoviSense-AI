@@ -7,6 +7,126 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 void main() {
+  test(
+    'concurrent identical GETs share transport but not mutable responses',
+    () async {
+      final gate = Completer<http.Response>();
+      var calls = 0;
+      final client = ApiClient.withProviders(
+        tokenProvider: () async => 'secret',
+        uidProvider: () => 'a',
+        baseUrl: 'https://example.test',
+        client: MockClient((_) {
+          calls++;
+          return gate.future;
+        }),
+      );
+      addTearDown(client.close);
+      final first = client.get('/inventory?p=1');
+      final second = client.get('/inventory?p=1');
+      await Future<void>.delayed(Duration.zero);
+      expect(calls, 1);
+      gate.complete(http.Response('{"items":[{"quantity":12}]}', 200));
+      final values = await Future.wait([first, second]);
+      values[0]['items'][0]['quantity'] = 0;
+      expect(values[1]['items'][0]['quantity'], 12);
+      await client.get('/inventory?p=1');
+      expect(calls, 2, reason: 'No completed responses are cached');
+    },
+  );
+
+  test(
+    'GET failures can retry and writes start a fresh read generation',
+    () async {
+      final oldRead = Completer<http.Response>();
+      var calls = 0;
+      var fail = true;
+      final client = ApiClient.withProviders(
+        tokenProvider: () async => 'secret',
+        uidProvider: () => 'a',
+        baseUrl: 'https://example.test',
+        client: MockClient((request) async {
+          if (request.method != 'GET') return http.Response('{"ok":true}', 200);
+          calls++;
+          if (fail) return http.Response('{"message":"Sin conexion"}', 503);
+          if (calls == 2) return oldRead.future;
+          return http.Response('{"quantity":15}', 200);
+        }),
+      );
+      addTearDown(client.close);
+      await expectLater(client.get('/inventory'), throwsA(isA<ApiException>()));
+      fail = false;
+      final first = client.get('/inventory');
+      await Future<void>.delayed(Duration.zero);
+      await client.post('/movimientos', {'cantidad': 3});
+      final second = await client.get('/inventory');
+      expect(second['quantity'], 15);
+      oldRead.complete(http.Response('{"quantity":12}', 200));
+      expect((await first)['quantity'], 12);
+      expect(calls, 3);
+    },
+  );
+
+  test(
+    'GET coalescing never mixes query scopes or authenticated users',
+    () async {
+      String? uid = 'a';
+      final gate = Completer<http.Response>();
+      var calls = 0;
+      final client = ApiClient.withProviders(
+        tokenProvider: () async => 'secret',
+        uidProvider: () => uid,
+        baseUrl: 'https://example.test',
+        client: MockClient((_) {
+          calls++;
+          return gate.future;
+        }),
+      );
+      addTearDown(client.close);
+      final old = client.get('/inventory?p=1');
+      final rejected = expectLater(old, throwsException);
+      await Future<void>.delayed(Duration.zero);
+      uid = 'b';
+      final newUser = client.get('/inventory?p=1');
+      final otherPlot = client.get('/inventory?p=2');
+      await Future<void>.delayed(Duration.zero);
+      expect(calls, 3);
+      gate.complete(http.Response('{"ok":true}', 200));
+      await rejected;
+      expect(await newUser, {'ok': true});
+      expect(await otherPlot, {'ok': true});
+    },
+  );
+
+  test(
+    'reads started during a write are not reused after it completes',
+    () async {
+      final writeGate = Completer<http.Response>();
+      final readGate = Completer<http.Response>();
+      var reads = 0;
+      final client = ApiClient.withProviders(
+        tokenProvider: () async => 'secret',
+        uidProvider: () => 'a',
+        baseUrl: 'https://example.test',
+        client: MockClient((request) async {
+          if (request.method == 'POST') return writeGate.future;
+          if (++reads == 1) return readGate.future;
+          return http.Response('{"quantity":15}', 200);
+        }),
+      );
+      addTearDown(client.close);
+      final write = client.post('/movement', {'cantidad': 3});
+      final during = client.get('/inventory');
+      await Future<void>.delayed(Duration.zero);
+      writeGate.complete(http.Response('{"ok":true}', 200));
+      await write;
+      expect((await client.get('/inventory'))['quantity'], 15);
+      readGate.complete(http.Response('{"quantity":12}', 200));
+      await during;
+      expect(reads, 2);
+    },
+  );
+
   test('allows cleartext HTTP only for local development hosts', () {
     for (final baseUrl in [
       'http://10.0.2.2:3000',

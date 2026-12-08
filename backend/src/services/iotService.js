@@ -124,7 +124,7 @@ function createIotService(db) {
             nombre_predio: text(data.nombre_predio ?? data.nombre, 'Nombre de predio'),
             municipio: data.municipio ?? null, superficie_ha: data.superficie_ha ?? null,
             uso: data.uso ?? null,
-            ...Object.fromEntries(['ubicacion', 'departamento', 'comunidad', 'referencia', 'latitud', 'longitud']
+            ...Object.fromEntries(['departamento', 'comunidad']
                 .filter(key => data[key] !== undefined).map(key => [key, data[key]])),
             operador_nombre: [profile.nombre, profile.apellidos].filter(Boolean).join(' ').trim(),
             tropas_incluidas: [...tropas].sort(),

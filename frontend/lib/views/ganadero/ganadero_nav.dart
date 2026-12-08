@@ -128,6 +128,7 @@ class GanaderoShellPage extends StatefulWidget {
 class _GanaderoShellPageState extends State<GanaderoShellPage> {
   static const int _homeTab = 0;
   int _currentIndex = _homeTab;
+  final _visited = <int>{_homeTab};
   bool _leaving = false;
   bool _allowExit = false;
 
@@ -170,19 +171,24 @@ class _GanaderoShellPageState extends State<GanaderoShellPage> {
     if (index < 0 || index > 3 || index == _currentIndex) return;
     FocusManager.instance.primaryFocus?.unfocus();
     _messengers[_currentIndex].currentState?.hideCurrentSnackBar();
-    setState(() => _currentIndex = index);
+    setState(() {
+      _visited.add(index);
+      _currentIndex = index;
+    });
   }
 
   @override
   Widget build(BuildContext context) {
-    final bridge = context.watch<Esp32BleBridgeService>();
-    final locked = isPredioCountLocked(bridge);
+    final (locked, connected) = context
+        .select<Esp32BleBridgeService, (bool, bool)>(
+          (bridge) => (isPredioCountLocked(bridge), bridge.isConnected),
+        );
     return _GanaderoTabsScope(
       currentIndex: _currentIndex,
       goToTab: _goToTab,
       exitToFinca: _exitToFinca,
       child: PopScope<void>(
-        canPop: _allowExit || (!locked && !bridge.isConnected && !_leaving),
+        canPop: _allowExit || (!locked && !connected && !_leaving),
         onPopInvokedWithResult: (didPop, _) {
           if (didPop) return;
           _exitToFinca();
@@ -202,7 +208,9 @@ class _GanaderoShellPageState extends State<GanaderoShellPage> {
                   enabled: index == _currentIndex,
                   child: ScaffoldMessenger(
                     key: _messengers[index],
-                    child: page,
+                    child: _visited.contains(index)
+                        ? page
+                        : const SizedBox.shrink(),
                   ),
                 ),
             ],

@@ -1,13 +1,15 @@
 class AppConfig {
   /// URL base de la API.
   ///
-  /// El valor por defecto sirve para depuracion local: en un telefono fisico
-  /// conectado por USB hay que publicar el puerto con
-  /// `adb reverse tcp:3000 tcp:3000`. Para otro entorno compile con
+  /// Por defecto se conecta al backend de produccion mediante HTTPS.
+  /// Para depuracion local puede usar
   /// `--dart-define=API_BASE_URL=http://<ip-local>:3000`.
+  /// Si utiliza 127.0.0.1 en un telefono por USB, publique el puerto con
+  /// `adb reverse tcp:3000 tcp:3000`.
   static const String apiBaseUrl = String.fromEnvironment(
     'API_BASE_URL',
-    defaultValue: 'http://127.0.0.1:3000',
+    defaultValue: 'https://bovi-sense-ai.vercel.app',
+    //defaultValue: 'http://127.0.0.1:3000',
   );
 
   /// Datos de soporte que se muestran en la pantalla de inicio de sesion.

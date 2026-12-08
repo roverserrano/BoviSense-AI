@@ -13,7 +13,12 @@ const PLOT_USES = new Set(['rotacion', 'engorda', 'mixto']);
 // independiente y no altera existencias.
 const ACTIVE_SESSION_STATUSES = new Set(['PENDING', 'STARTED', 'RUNNING', 'BUSY']);
 const PLOT_FIELDS = new Set(['nombre', 'municipio', 'superficie_ha', 'uso', 'departamento',
-    'comunidad', 'referencia', 'latitud', 'longitud', 'observaciones', 'archivado', 'fotos', 'max_tropas']);
+    'comunidad', 'observaciones', 'archivado', 'max_tropas']);
+
+// Filtrar datos heredados al responder sin modificar los documentos existentes.
+function publicPlot(data, id) {
+    return { ...Object.fromEntries(Object.entries(data).filter(([key]) => PLOT_FIELDS.has(key))), id };
+}
 
 function plotCapacity(data) {
     const value = data.max_tropas ?? 1;
@@ -82,12 +87,10 @@ function plotPayload(input, partial = false) {
         result.max_tropas = body.max_tropas ?? 1;
     }
     if (!partial || Object.hasOwn(body, 'municipio')) result.municipio = text(body.municipio, 'Municipio / localidad', 240);
-    for (const name of ['departamento', 'comunidad', 'referencia', 'observaciones']) {
+    for (const name of ['departamento', 'comunidad', 'observaciones']) {
         if (!partial || Object.hasOwn(body, name)) result[name] = optionalText(body[name], name, name === 'observaciones' ? 2000 : 240);
     }
-    for (const [name, min, max] of [['superficie_ha', 0, 1000000000], ['latitud', -90, 90], ['longitud', -180, 180]]) {
-        if (!partial || Object.hasOwn(body, name)) result[name] = decimal(body[name], name, min, max);
-    }
+    if (!partial || Object.hasOwn(body, 'superficie_ha')) result.superficie_ha = decimal(body.superficie_ha, 'superficie_ha', 0, 1000000000);
     if ((!partial || Object.hasOwn(body, 'superficie_ha')) && !(result.superficie_ha > 0)) throw new HttpError(400, 'La superficie debe ser mayor que cero.');
     if (!partial || Object.hasOwn(body, 'uso')) {
         result.uso = body.uso === undefined ? 'mixto' : body.uso;
@@ -97,19 +100,6 @@ function plotPayload(input, partial = false) {
         throw new HttpError(400, 'Usa la operacion de archivar para retirar un predio.');
     }
     if (!partial) result.archivado = false;
-    if (!partial || Object.hasOwn(body, 'fotos')) {
-        const photos = body.fotos === undefined ? [] : body.fotos;
-        if (!Array.isArray(photos) || photos.length > 0) throw new HttpError(400, 'Usa la carga privada de fotos para agregar imágenes.');
-        result.fotos = photos.map(photo => {
-            const url = text(photo, 'Foto', 2048);
-            try {
-                if (!['https:', 'http:'].includes(new URL(url).protocol)) throw new Error('protocol');
-            } catch {
-                throw new HttpError(400, 'Enlace de foto invalido.');
-            }
-            return url;
-        });
-    }
     return result;
 }
 
@@ -252,7 +242,8 @@ function createFarmService(db) {
 
     async function list(uid, name) {
         const snapshot = await collection(uid, name).get();
-        return snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id })).sort((a, b) => a.id.localeCompare(b.id));
+        return snapshot.docs.map(doc => name === 'Predios' ? publicPlot(doc.data(), doc.id)
+            : { ...doc.data(), id: doc.id }).sort((a, b) => a.id.localeCompare(b.id));
     }
 
     async function createPlot(uid, input) {
@@ -264,7 +255,7 @@ function createFarmService(db) {
 
     async function getPlot(uid, id) {
         const snapshot = await collection(uid, 'Predios').doc(documentId(id)).get();
-        return { ...required(snapshot, 'Predio'), id: snapshot.id };
+        return publicPlot(required(snapshot, 'Predio'), snapshot.id);
     }
 
     async function updatePlot(uid, id, input) {
@@ -292,7 +283,7 @@ function createFarmService(db) {
                 }
             }
             if (Object.keys(data).length) tx.update(ref, data);
-            return { ...existing, ...data, id: ref.id };
+            return publicPlot({ ...existing, ...data }, ref.id);
         });
     }
 
@@ -307,7 +298,7 @@ function createFarmService(db) {
             }
             await ensureNoActiveCount(tx, uid, [id]);
             tx.update(ref, { archivado: true });
-            return { ...data, id, archivado: true };
+            return publicPlot({ ...data, archivado: true }, id);
         });
     }
 

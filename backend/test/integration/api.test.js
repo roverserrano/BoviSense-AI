@@ -133,6 +133,18 @@ test('automatic time bootstrap is authenticated, owner scoped and independent of
     assert.equal((await db.doc(`IotCommands/${id}`).get()).exists, false);
 });
 
+test('las rutas de fotografias retiradas no permiten consultar, subir ni eliminar imagenes', async () => {
+    for (const [method, path] of [
+        ['GET', '/api/ganadero/predios/legacy/fotos'],
+        ['POST', '/api/ganadero/predios/legacy/fotos'],
+        ['DELETE', '/api/ganadero/predios/legacy/fotos/image'],
+    ]) {
+        const result = await call(path, userToken, method, method === 'POST' ? {} : undefined);
+        assert.equal(result.status, 404);
+        assert.equal(result.body.message, 'Ruta no encontrada.');
+    }
+});
+
 test('health, authentication, roles and pagination', async () => {
     assert.equal((await call('/health', null)).status, 200);
     assert.equal((await call('/api/admin/usuarios', null)).status, 401);
@@ -142,6 +154,31 @@ test('health, authentication, roles and pagination', async () => {
     const next = await call(`/api/admin/usuarios?limit=2&cursor=${first.body.next_cursor}`, adminToken);
     assert.equal(next.body.usuarios.length, 1);
     assert.equal((await call('/api/admin/usuarios?limit=2abc', adminToken)).status, 400);
+});
+
+test('ultimos conteos por predio exige autenticacion y mantiene el aislamiento', async () => {
+    const refs = [
+        db.doc('Usuarios/user-test/Conteos/batch-old'),
+        db.doc('Usuarios/user-test/Conteos/batch-new'),
+        db.doc('Usuarios/other-test/Conteos/batch-foreign'),
+    ];
+    try {
+        await Promise.all(refs.map((ref, index) => ref.set({
+            predio_id: 'batch-plot', cantidad_detectada: [5, 0, 99][index],
+            fecha_hora_inicio: Timestamp.fromMillis(1000 + index),
+        })));
+        assert.equal((await call('/api/ganadero/conteos/ultimos-por-predio', null)).status, 401);
+        const response = await call('/api/ganadero/conteos/ultimos-por-predio?uid=other-test');
+        assert.equal(response.status, 200);
+        const plot = response.body.conteos.filter(item => item.predio_id === 'batch-plot');
+        assert.equal(plot.length, 1);
+        assert.equal(plot[0].id, 'batch-new');
+        assert.equal(plot[0].cantidad_detectada, 0);
+        const other = await call('/api/ganadero/conteos/ultimos-por-predio', otherToken);
+        assert.equal(other.body.conteos.find(item => item.predio_id === 'batch-plot').id, 'batch-foreign');
+    } finally {
+        await Promise.all(refs.map(ref => ref.delete()));
+    }
 });
 
 test('signed counting is idempotent and isolated', async () => {

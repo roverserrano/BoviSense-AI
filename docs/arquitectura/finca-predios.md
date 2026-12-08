@@ -69,8 +69,7 @@ de general a engorda y luego elegir su predio compatible.
 Las cantidades se interpretan en base decimal y se validan como enteros,
 sin convertir un decimal pegado en otra cantidad (por ejemplo, `1.5` en `15`).
 Se verifica cantidad disponible, límite por movimiento y saldos resultantes.
-Superficie admite coma decimal positiva; coordenadas deben ser finitas y
-estar en rango. El registro guiado muestra únicamente orígenes activos con
+Superficie admite coma decimal positiva. El registro guiado muestra únicamente orígenes activos con
 saldo positivo de la tropa seleccionada. Su ingreso por compra solo ofrece
 tropas generales; crear una tropa inicial de engorda conserva el tipo
 `inicial`, sin convertirla en compra.
@@ -138,44 +137,41 @@ Todas las rutas están bajo `/api/ganadero`:
   de iniciar y permite confirmarla en la app.
 - `GET /sesion-activa`; recupera el contexto de una sesión activa tras una
   desconexión o reinicio de la app.
-- `GET/POST /predios/:id/fotos`, `DELETE /predios/:id/fotos/:fotoId`.
 - Dashboard, conteos y alertas admiten `predio_id`; conteos admiten `tropa_id`,
   `desde` y `hasta`. `GET /dashboard` sin predio devuelve también `resumen_finca`;
   con predio devuelve `resumen_predio` (ganado presente, tropas y último conteo).
   Los registros anteriores sin predio se identifican como
   “Histórico anterior · Predio no registrado”.
+- `GET /conteos/ultimos-por-predio`; último conteo de cada predio del usuario,
+  con la misma prioridad de documentos actuales sobre heredados y el mismo
+  desempate por fecha e identificador que el historial.
 
-## Fotografías
+## Datos complementarios y comprobantes
 
-Configurar `FIREBASE_STORAGE_BUCKET` en el entorno privado del backend. El
-bucket debe existir y la cuenta de servicio debe poder gestionar objetos y
-firmar URLs temporales. `storage.rules` niega todo acceso directo del cliente;
-las fotos solo pasan por el backend autenticado. `firebase.json` referencia las
-reglas y `firestore.indexes.json` queda listo para desplegar los índices que
-requiera el proyecto. Las consultas actuales usan índices automáticos de un
-solo campo o el orden implícito de `__name__`; no requieren índices compuestos
-personalizados. No publicar el bucket ni conceder escrituras públicas. Este
-cambio no crea recursos externos ni despliega permisos.
+El registro y la edición del predio conservan departamento, comunidad y
+observaciones como datos opcionales. Coordenadas, referencia de ubicación y
+fotografías se retiraron del formulario y del contrato del backend. Las rutas
+de fotografías ya no existen. No se necesita un bucket para registrar predios
+ni realizar conteos.
 
-Las fotos se suben como cuerpo binario JPEG/PNG al backend autenticado; máximo
-5 MB y tres fotos por predio. Se decodifican y normalizan con `sharp`. No hay
-URLs permanentes públicas. La carga está disponible durante el registro guiado
-y también al editar un predio desde su ficha. Si falta la configuración de
-Storage, la operación de fotos informa el error; el registro del predio sigue
-disponible y se puede reintentar.
+Los documentos y archivos antiguos se conservan sin migraciones ni borrados;
+los campos retirados no se publican en las respuestas de predios ni en el
+contexto de nuevos conteos. `storage.rules` mantiene denegado el acceso directo
+para proteger archivos que pudieran existir. Esta modificación no despliega
+reglas ni cambia recursos externos.
 
-La app selecciona imágenes con `image_picker` y exporta comprobantes locales
-con `pdf`/`printing`. Un comprobante usa el registro histórico guardado; no es
-un certificado oficial. La foto del predio no es una captura del detector.
+La app conserva la exportación local con `pdf`/`printing`. Un comprobante usa
+el registro histórico guardado; no es un certificado oficial.
 
 ## Validación antes de despliegue
 
 Ejecutar unitarias de backend, integración con emuladores Auth/Firestore,
 `flutter analyze` y `flutter test`. Comprobar transferencias parciales,
 reintentos, autorización cruzada, bloqueo durante conteo, independencia entre
-predios y persistencia del contexto histórico. Las fotos necesitan además
-validación en un bucket privado de pruebas; cámara, galería, compartir PDF y
-BLE/Jetson se comprueban en Android con autorización del operador.
+predios y persistencia del contexto histórico. Verificar que el registro de un
+predio vacío finaliza sin pasos adicionales y que los campos retirados se
+rechazan sin borrar los datos heredados. Compartir PDF y BLE/Jetson se
+comprueban en Android con autorización del operador.
 
 No hay inventario individual, mapas, cálculo nutricional ni modo offline
 completo en esta versión. Nunca presentar estado guardado o autenticado sin
@@ -260,7 +256,7 @@ conteos simulados en Firestore. Las pruebas locales cubren 146 casos Flutter,
 `count_running.png` es una captura de Flutter Test Engine, no una prueba física
 de inferencia ni una medición de precisión del detector.
 
-## Verificación local de esta implementación
+## Verificación local anterior a la simplificación del registro
 
 - Backend: `npm test` pasa sus siete archivos de pruebas, incluidas las 39 del
   servicio de inventario ejecutadas también directamente y 22 del servicio IoT.
@@ -271,11 +267,12 @@ de inferencia ni una medición de precisión del detector.
   aunque el lease BLE expire y el bloqueo de otro contexto.
 - Flutter: análisis sin observaciones; 146 pruebas con
   `flutter test --no-pub --dart-define=API_BASE_URL=https://bovi-sense-ai.vercel.app`.
-  La URL explícita satisface una prueba de configuración previa; el valor por
-  defecto del código sigue siendo `http://127.0.0.1:3000`. Las pruebas usan
+  La URL explícita satisfacía una prueba de configuración previa. El valor por
+  defecto actual es `https://bovi-sense-ai.vercel.app`. Las pruebas usan
   dobles HTTP y no hacen peticiones a la API alojada.
 - Registro guiado verificado en pruebas de widget: finca, predio, datos
-  complementarios, ganado inicial o traslado y fotografías opcionales.
+  complementarios y ganado inicial o traslado. El paso de fotografías se
+  retiró posteriormente.
 - La cantidad declarada se muestra antes de iniciar; si es cero, el botón de
   inicio queda bloqueado y se indica que faltan existencias.
 - Reglas de tipo de tropa y uso del predio cubiertas por pruebas: compras
@@ -290,8 +287,66 @@ de inferencia ni una medición de precisión del detector.
   `frontend/test/goldens/movement_general_engorda.png`. El formulario de inicio
   sin campos opcionales se captura en `frontend/test/goldens/count_assigned_scope.png`.
 - PDF generado y texto español comprobado mediante extracción local.
-- Las pruebas de fotos usan dobles de Storage y decodificación real con sharp;
-  no se utilizó un bucket real ni equipos físicos.
+- Las pruebas anteriores de fotos usaban dobles de Storage y decodificación
+  con sharp; no se utilizó un bucket real ni equipos físicos. Se retiraron
+  junto con la funcionalidad.
+
+## Simplificación del registro — 2026-12-07
+
+Agregar un predio tiene tres pasos: predio, datos complementarios y ganado.
+Crear la primera finca añade el paso inicial de nombre de finca (cuatro pasos).
+Finalizar guarda el ganado o permite dejar el predio vacío y vuelve al listado.
+No se solicitan coordenadas, referencia ni fotografías. Se conservan
+municipio/localidad, superficie, uso, cupos, departamento, comunidad,
+observaciones y todas las reglas de inventario y conteo.
+
+La regresión cubre los campos retirados, la conservación de documentos
+heredados, el cierre del registro y los reintentos de movimientos sin duplicar
+ganado. La integración con emuladores comprueba también que las antiguas rutas
+de fotos devuelvan 404.
+
+## Navegación y carga — 2026-12-07
+
+El espacio de trabajo monta solo la pestaña visitada, reteniéndola al cambiar
+de destino. Los bloqueos de sesión y la desconexión BLE al regresar a la finca
+siguen siendo responsabilidad del contenedor, aunque Conteo no esté visible.
+Las notificaciones de telemetría que no cambian esos bloqueos no reconstruyen
+todo el contenedor.
+
+Resumen no consulta la lista de alertas, porque ya recibe su número en el
+dashboard. Historial carga sus listas en paralelo y reutiliza el resumen ya
+disponible. La ficha carga datos y movimientos en paralelo. Las actualizaciones
+después de guardar un conteo o leer una alerta también se hacen en paralelo.
+Actualizar manualmente sigue consultando al servidor.
+
+`ApiClient` agrupa exclusivamente GET simultáneos con el mismo usuario, URL y
+generación de escritura. Elimina la petición al completarse o fallar y entrega
+copias independientes a los consumidores. POST/PUT/DELETE cambian la generación
+al comenzar y terminar, para no reutilizar una lectura anterior a la operación.
+Las firmas, los comandos, los tokens y las comprobaciones de inventario
+conservan su validación en el backend.
+
+El listado reemplaza la consulta individual de conteos de cada predio por una
+petición conjunta, paralela a las consultas de inventario. Si esa petición
+falla, conserva el inventario e informa el error sin mostrar un resultado cero
+inventado. Un 404 activa temporalmente la consulta individual anterior, para
+permitir actualizar app y backend por separado.
+
+Medición reproducible con dobles HTTP, sin latencia de Internet:
+
+| Recorrido | Antes | Después |
+| --- | --- | --- |
+| Montar el espacio de trabajo de un predio | 15 solicitudes | 1 solicitud |
+| Cargar finca con ocho predios | 13 solicitudes | 6 solicitudes |
+| Volver entre pestañas visitadas sin cambios | Sin garantía explícita | Sin solicitudes adicionales en la prueba |
+
+La primera fila no incluye la comprobación previa de sesión activa al abrir
+un predio: se mantiene. La segunda requiere el backend actualizado. Las pruebas
+comprueban también que un usuario no reciba los datos de otro y que una lectura
+posterior a una escritura no comparta la petición anterior. No se han medido
+FPS ni tiempos reales en teléfono ni en Vercel. El endpoint conjunto todavía
+recorre los conteos propios y heredados del usuario una vez por carga; historiales
+muy grandes requerirían evaluar un resumen persistido con pruebas adicionales.
 
 El SDK actual necesita fijar `image 4.5.4`: `image 4.11.0` intenta invocar
 `archive.decodeLazy`, inexistente en la versión compatible resuelta. Esta

@@ -28,9 +28,11 @@ class _HistorialConteosPageState extends State<HistorialConteosPage> {
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       final vm = context.read<GanaderoViewModel>();
-      await vm.loadHistorial();
-      await vm.loadAlertas();
-      await vm.loadDashboard();
+      await Future.wait([
+        vm.loadHistorial(),
+        vm.loadAlertas(),
+        vm.loadDashboard(refresh: false),
+      ]);
     });
   }
 
@@ -96,9 +98,11 @@ class _HistorialConteosPageState extends State<HistorialConteosPage> {
       body: RefreshIndicator(
         onRefresh: () async {
           setState(() => _filterRefresh++);
-          await vm.loadHistorial();
-          await vm.loadAlertas();
-          await vm.loadDashboard();
+          await Future.wait([
+            vm.loadHistorial(),
+            vm.loadAlertas(),
+            vm.loadDashboard(),
+          ]);
         },
         child: ListView(
           key: const PageStorageKey('Historial-scroll'),

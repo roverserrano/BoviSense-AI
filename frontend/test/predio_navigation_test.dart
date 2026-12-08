@@ -215,10 +215,9 @@ class Fixture {
               }
             : path.endsWith('/alertas')
             ? {'alertas': []}
-            : path.endsWith('/conteos')
+            : path.endsWith('/conteos') ||
+                  path.endsWith('/conteos/ultimos-por-predio')
             ? {'conteos': []}
-            : path.contains('/fotos')
-            ? {'fotos': []}
             : {'conteo': record.contexto};
         return http.Response(
           jsonEncode(data),
@@ -249,6 +248,64 @@ class Fixture {
 }
 
 void main() {
+  testWidgets(
+    'shell loads only visited tabs and retains them without reloading',
+    (tester) async {
+      final f = Fixture();
+      addTearDown(f.dispose);
+      await tester.pumpWidget(f.app(const GanaderoShellPage()));
+      await tester.pumpAndSettle();
+      debugPrint(
+        'Opening requests: ${f.requests.map((uri) => uri.path).toList()}',
+      );
+      expect(
+        f.requests.where((uri) => uri.path.endsWith('/dashboard')),
+        hasLength(1),
+      );
+      expect(f.requests.where((uri) => uri.path.endsWith('/conteos')), isEmpty);
+      expect(f.requests.where((uri) => uri.path.endsWith('/alertas')), isEmpty);
+      expect(
+        f.requests.where((uri) => uri.path.endsWith('/movimientos')),
+        isEmpty,
+      );
+      expect(
+        find.byType(CountScopeSelector, skipOffstage: false),
+        findsNothing,
+      );
+      await tester.tap(
+        find.descendant(
+          of: find.byType(GanaderoBottomNavBar),
+          matching: find.text('Historial'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        f.requests.where((uri) => uri.path.endsWith('/conteos')),
+        hasLength(1),
+      );
+      expect(
+        f.requests.where((uri) => uri.path.endsWith('/alertas')),
+        hasLength(1),
+      );
+      expect(
+        f.requests.where((uri) => uri.path.endsWith('/dashboard')),
+        hasLength(1),
+      );
+      final calls = f.requests.length;
+      for (final label in ['Resumen', 'Historial']) {
+        await tester.tap(
+          find.descendant(
+            of: find.byType(GanaderoBottomNavBar),
+            matching: find.text(label),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+      expect(f.requests, hasLength(calls));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets(
     'return waits for BLE release before clearing predio and opening another',
     (tester) async {
