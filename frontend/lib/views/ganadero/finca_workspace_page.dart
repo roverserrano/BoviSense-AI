@@ -10,7 +10,6 @@ import '../../data/services/api_client.dart';
 import '../common/bovisense_ui.dart';
 import '../common/session_actions.dart';
 import 'farm_setup_flow.dart';
-import 'predio_photos.dart';
 import 'widgets/ganadero_widgets.dart';
 
 typedef _Record = Map<String, dynamic>;
@@ -142,6 +141,15 @@ class _FincaWorkspacePageState extends State<FincaWorkspacePage>
           _error = null;
         });
       } else {
+        // Arranca junto con el inventario, sin hacer depender su validez del
+        // historial. La captura del error evita futuros sin manejar si falla
+        // alguna de las otras consultas.
+        final latest = repo
+            .farmGet('/conteos/ultimos-por-predio')
+            .then<({_Record? data, Object? error})>(
+              (data) => (data: data, error: null),
+              onError: (Object error) => (data: null, error: error),
+            );
         final results = await Future.wait([
           repo.farmGet('/predios'),
           repo.farmGet('/tropas'),
@@ -164,23 +172,41 @@ class _FincaWorkspacePageState extends State<FincaWorkspacePage>
         final active = predios
             .where((item) => item['archivado'] != true)
             .toList();
-        // Bound fan-out for farms with many plots. One failed count query does
-        // not turn valid stock into an empty or unavailable workspace.
-        for (var offset = 0; offset < active.length; offset += 3) {
-          await Future.wait(
-            active.skip(offset).take(3).map((item) async {
-              final id = _id(item);
-              try {
-                final result = await repo.farmGet(
-                  '/conteos?predio_id=${Uri.encodeQueryComponent(id)}&limit=1',
-                );
-                final counts = _records(result, 'conteos');
-                lastCounts[id] = counts.isEmpty ? null : counts.first;
-              } catch (_) {
-                countErrors.add(id);
+        final recent = await latest;
+        if (recent.error is ApiException &&
+            (recent.error as ApiException).isNotFound) {
+          // Compatibilidad temporal si el backend aun no fue actualizado.
+          for (var offset = 0; offset < active.length; offset += 3) {
+            await Future.wait(
+              active.skip(offset).take(3).map((item) async {
+                final id = _id(item);
+                try {
+                  final result = await repo.farmGet(
+                    '/conteos?predio_id=${Uri.encodeQueryComponent(id)}&limit=1',
+                  );
+                  final counts = _records(result, 'conteos');
+                  lastCounts[id] = counts.isEmpty ? null : counts.first;
+                } catch (_) {
+                  countErrors.add(id);
+                }
+              }),
+            );
+          }
+        } else {
+          try {
+            if (recent.error != null) throw recent.error!;
+            final counts = _records(recent.data!, 'conteos');
+            for (final count in counts) {
+              final id = count['predio_id'];
+              if (id is! String || lastCounts.containsKey(id)) {
+                throw const FormatException('Ultimos conteos invalidos');
               }
-            }),
-          );
+              lastCounts[id] = count;
+            }
+          } catch (_) {
+            lastCounts.clear();
+            countErrors.addAll(active.map(_id));
+          }
         }
         final data = _FarmData(
           _Record.from(response['finca'] as Map),
@@ -556,11 +582,6 @@ class _FincaWorkspacePageState extends State<FincaWorkspacePage>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (!archived)
-            PredioPhotoPreview(
-              key: ValueKey('photo-${_id(item)}-${data.hashCode}'),
-              predioId: _id(item),
-            ),
           Row(
             children: [
               Expanded(
@@ -1116,9 +1137,6 @@ class _PredioEditorState extends _SavingState<PredioEditor> {
     'superficie_ha': 'Superficie (ha)',
     'departamento': 'Departamento (opcional)',
     'comunidad': 'Comunidad (opcional)',
-    'referencia': 'Referencia de ubicación (opcional)',
-    'latitud': 'Latitud (opcional)',
-    'longitud': 'Longitud (opcional)',
     'observaciones': 'Observaciones (opcional)',
   };
   late final _controllers = {
@@ -1139,24 +1157,17 @@ class _PredioEditorState extends _SavingState<PredioEditor> {
   Future<void> _save() => save(() async {
     final body = <String, dynamic>{
       for (final entry in _controllers.entries)
-        if (!['superficie_ha', 'latitud', 'longitud'].contains(entry.key))
-          entry.key: entry.value.text.trim(),
+        if (entry.key != 'superficie_ha') entry.key: entry.value.text.trim(),
       'superficie_ha': double.parse(
         _controllers['superficie_ha']!.text.replaceAll(',', '.'),
       ),
       'uso': _uso,
       'max_tropas': _maxTropas,
     };
-    for (final key in ['latitud', 'longitud']) {
-      final value = _controllers[key]!.text.trim();
-      body[key] = value.isEmpty
-          ? null
-          : double.parse(value.replaceAll(',', '.'));
-    }
     if (widget.item == null) {
       await widget.repo.farmPost('/predios', body);
     } else {
-      // PATCH-like PUT: photo metadata and archive status belong to their own actions.
+      // PUT parcial: el archivado conserva su operacion independiente.
       await widget.repo.farmPut(_itemPath('/predios', widget.item!), body);
     }
   });
@@ -1185,7 +1196,7 @@ class _PredioEditorState extends _SavingState<PredioEditor> {
           maxLines: entry.key == 'observaciones' ? 3 : 1,
           maxLength: entry.key == 'observaciones'
               ? 2000
-              : ['superficie_ha', 'latitud', 'longitud'].contains(entry.key)
+              : entry.key == 'superficie_ha'
               ? null
               : entry.key == 'nombre'
               ? 120
@@ -1193,11 +1204,6 @@ class _PredioEditorState extends _SavingState<PredioEditor> {
           textCapitalization: TextCapitalization.sentences,
           keyboardType: entry.key == 'superficie_ha'
               ? const TextInputType.numberWithOptions(decimal: true)
-              : ['latitud', 'longitud'].contains(entry.key)
-              ? const TextInputType.numberWithOptions(
-                  decimal: true,
-                  signed: true,
-                )
               : TextInputType.text,
           validator: (value) {
             if (entry.key == 'superficie_ha') {
@@ -1207,19 +1213,6 @@ class _PredioEditorState extends _SavingState<PredioEditor> {
               }
               return area > 1000000000
                   ? 'La superficie máxima es de 1000000000 ha'
-                  : null;
-            }
-            if (entry.key == 'latitud' || entry.key == 'longitud') {
-              final text = (value ?? '').trim();
-              if (text.isEmpty) return null;
-              final parsed = double.tryParse(text.replaceAll(',', '.'));
-              final min = entry.key == 'latitud' ? -90 : -180;
-              final max = entry.key == 'latitud' ? 90 : 180;
-              return parsed == null ||
-                      !parsed.isFinite ||
-                      parsed < min ||
-                      parsed > max
-                  ? 'Ingresa un valor entre $min y $max'
                   : null;
             }
             return ['nombre', 'municipio'].contains(entry.key)
@@ -1240,13 +1233,6 @@ class _PredioEditorState extends _SavingState<PredioEditor> {
           ),
           const SizedBox(height: 12),
         ],
-      ],
-      if (widget.item != null) ...[
-        const SizedBox(height: 8),
-        Provider<GanaderoRepository>.value(
-          value: widget.repo,
-          child: PredioPhotos(predioId: _id(widget.item!)),
-        ),
       ],
     ],
   );

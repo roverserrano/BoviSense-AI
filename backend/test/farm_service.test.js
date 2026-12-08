@@ -232,25 +232,23 @@ test('finca permite onboarding vacio, guarda nombre y aisla propietarios', async
     await rejects(h.service.getFarm('../other'), 400);
 });
 
-test('predios y tropas: metadatos completos, fotos por defecto y actualizacion parcial', async () => {
+test('predios y tropas: metadatos vigentes y actualizacion parcial', async () => {
     const h = harness();
     const first = await h.service.createPlot('user', { nombre: ' Norte ', municipio: 'Local', superficie_ha: 10 });
-    assert.deepEqual(first.fotos, []);
+    assert.equal(Object.hasOwn(first, 'fotos'), false);
     assert.equal(first.archivado, false);
     assert.equal(first.uso, 'mixto');
-    assert.equal(first.latitud, null);
+    assert.equal(Object.hasOwn(first, 'latitud'), false);
     const metadata = {
         nombre: 'Sur', municipio: 'Trinidad', superficie_ha: 123.5, uso: 'engorda', departamento: 'Beni',
-        comunidad: 'Palmar', referencia: 'Camino principal', latitud: -14.83, longitud: -64.9,
-        observaciones: 'Agua disponible', fotos: [],
+        comunidad: 'Palmar', observaciones: 'Agua disponible',
     };
     const plot = await h.service.createPlot('user', metadata);
     assert.deepEqual(plot, { id: plot.id, ...metadata, archivado: false, max_tropas: 1 });
-    const updated = await h.service.updatePlot('user', plot.id, { municipio: 'San Javier', latitud: 0, fotos: [] });
+    const updated = await h.service.updatePlot('user', plot.id, { municipio: 'San Javier' });
     assert.equal(updated.municipio, 'San Javier');
-    assert.equal(updated.latitud, 0);
     assert.equal(updated.superficie_ha, metadata.superficie_ha);
-    assert.deepEqual(updated.fotos, []);
+    assert.equal(Object.hasOwn(updated, 'fotos'), false);
     assert.deepEqual(await h.service.updatePlot('user', plot.id, {}), updated);
     assert.ok((await h.service.listPlots('user')).some(item => item.id === plot.id));
     assert.deepEqual(await h.service.listPlots('other'), []);
@@ -273,6 +271,27 @@ test('validacion de predios rechaza formatos, coordenadas, fotos, campos extra y
     for (const data of invalid) await rejects(h.service.createPlot('user', data), 400);
     for (const data of [null, {}, { nombre: 'x', propietario: 'other' }]) await rejects(h.service.createHerd('user', data), 400);
     await rejects(h.service.updatePlot('user', 'p1', { archivado: true }), 400);
+});
+
+test('los campos retirados se rechazan y los datos heredados se conservan sin publicarse', async () => {
+    const h = harness();
+    const retired = { latitud: 0, longitud: 0, referencia: 'Camino', fotos: [] };
+    h.seed('Predios', 'legacy', { nombre: 'Anterior', municipio: 'Local', superficie_ha: 12,
+        uso: 'mixto', archivado: false, max_tropas: 1, ...retired });
+    const assertPublic = plot => {
+        assert.equal(plot.nombre, 'Anterior');
+        for (const key of Object.keys(retired)) assert.equal(Object.hasOwn(plot, key), false);
+    };
+    assertPublic(await h.service.getPlot('user', 'legacy'));
+    assertPublic((await h.service.listPlots('user')).find(plot => plot.id === 'legacy'));
+    assertPublic(await h.service.updatePlot('user', 'legacy', { observaciones: 'Actualizado' }));
+    assertPublic(await h.service.archivePlot('user', 'legacy'));
+    const stored = h.docs.get('Usuarios/user/Fincas/general/Predios/legacy');
+    for (const [key, value] of Object.entries(retired)) assert.deepEqual(stored[key], value);
+    for (const [key, value] of Object.entries(retired)) {
+        await rejects(h.service.createPlot('user', { nombre: 'Nuevo', municipio: 'Local', superficie_ha: 10, [key]: value }), 400);
+        await rejects(h.service.updatePlot('user', 'p1', { [key]: value }), 400);
+    }
 });
 
 test('todos los movimientos aplican deltas exactos y el traslado conserva la suma', async () => {
@@ -702,7 +721,7 @@ test('router cumple rutas, wrappers y status; GET movimientos entrega envelope p
     const plot = await request(router, 'POST', '/predios', { nombre: 'Nuevo', municipio: 'Local', superficie_ha: 10 });
     assert.equal(plot.status, 201);
     const id = plot.body.predio.id;
-    assert.deepEqual(plot.body.predio.fotos, []);
+    assert.equal(Object.hasOwn(plot.body.predio, 'fotos'), false);
     assert.equal((await request(router, 'PUT', `/predios/${id}`, { nombre: 'Editado' })).body.predio.nombre, 'Editado');
     assert.equal((await request(router, 'POST', `/predios/${id}/archivar`)).body.predio.archivado, true);
     assert.ok(Array.isArray((await request(router, 'GET', '/predios')).body.predios));

@@ -4,7 +4,6 @@ import '../models/conteo_model.dart';
 import '../models/dispositivo_conteo_model.dart';
 import '../models/ganadero_dashboard_model.dart';
 import '../services/api_client.dart';
-import 'dart:typed_data';
 
 class GanaderoRepository {
   GanaderoRepository({required ApiClient apiClient}) : _apiClient = apiClient;
@@ -158,12 +157,6 @@ class GanaderoRepository {
   );
   Future<Map<String, dynamic>> farmDelete(String path) async =>
       Map<String, dynamic>.from(await _apiClient.delete('/api/ganadero$path'));
-  Future<void> uploadPredioPhoto(String id, Uint8List bytes, String mime) =>
-      _apiClient.upload(
-        '/api/ganadero/predios/${Uri.encodeComponent(id)}/fotos',
-        bytes,
-        mime,
-      );
   String scopedPath(String path, {String? cursor}) {
     final params = <String, String>{
       if (selectedPredio != null) 'predio_id': selectedPredio!['id'].toString(),

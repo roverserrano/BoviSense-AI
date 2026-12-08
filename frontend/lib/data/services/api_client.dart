@@ -54,6 +54,8 @@ class ApiClient {
   final http.Client _client;
   final Duration timeout;
   bool _closed = false;
+  int _readGeneration = 0;
+  final _pendingGets = <(String, int, String), Future<dynamic>>{};
 
   String get baseOrigin => _base.origin;
 
@@ -89,44 +91,52 @@ class ApiClient {
         (first == 192 && second == 168);
   }
 
-  Future<dynamic> get(String path) => _request('GET', path);
-  Future<dynamic> post(String path, Map<String, dynamic> body) =>
-      _request('POST', path, body);
-  Future<dynamic> put(String path, Map<String, dynamic> body) =>
-      _request('PUT', path, body);
-  Future<dynamic> delete(String path) => _request('DELETE', path);
-  Future<void> upload(String path, List<int> bytes, String mime) async {
+  /// Comparte solo lecturas simultáneas; nunca conserva respuestas terminadas.
+  /// Cada consumidor recibe su copia para no modificar los datos de otra vista.
+  Future<dynamic> get(String path) async {
     final uid = _uidProvider();
-    if (_closed || uid == null) throw Exception('Inicia sesión nuevamente.');
-    if (bytes.length > 5 * 1024 * 1024) throw Exception('La foto supera 5 MB.');
-    final token = await _tokenProvider();
-    if (token == null || _uidProvider() != uid) {
-      throw Exception('La sesión ha cambiado.');
-    }
-    final uri = _base.resolve(path);
-    if (uri.origin != _base.origin) throw ArgumentError('Destino no permitido');
-    final abort = Completer<void>();
-    final request =
-        http.AbortableRequest('POST', uri, abortTrigger: abort.future)
-          ..followRedirects = false
-          ..headers.addAll({
-            'Authorization': 'Bearer $token',
-            'Content-Type': mime,
-          })
-          ..bodyBytes = bytes;
+    if (_closed || uid == null) throw Exception('Inicia sesion nuevamente.');
+    final key = (uid, _readGeneration, _base.resolve(path).toString());
+    final pending = _pendingGets.putIfAbsent(key, () => _request('GET', path));
     try {
-      final response = await (() async => http.Response.fromStream(
-        await _client.send(request),
-      ))().timeout(timeout);
+      final result = await pending;
       if (_closed || _uidProvider() != uid) {
-        throw Exception('La sesión ha cambiado.');
+        throw Exception('La sesion ha cambiado.');
       }
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        final data = jsonDecode(response.body);
-        throw Exception(data['message'] ?? 'No se pudo guardar la fotografía.');
-      }
+      return _copyJson(result);
     } finally {
-      if (!abort.isCompleted) abort.complete();
+      if (identical(_pendingGets[key], pending)) _pendingGets.remove(key);
+    }
+  }
+
+  static dynamic _copyJson(dynamic value) {
+    if (value is Map<String, dynamic>) {
+      return value.map((key, item) => MapEntry(key, _copyJson(item)));
+    }
+    if (value is List) return value.map(_copyJson).toList();
+    return value;
+  }
+
+  Future<dynamic> post(String path, Map<String, dynamic> body) =>
+      _write('POST', path, body);
+
+  Future<dynamic> put(String path, Map<String, dynamic> body) =>
+      _write('PUT', path, body);
+
+  Future<dynamic> delete(String path) => _write('DELETE', path);
+
+  Future<dynamic> _write(
+    String method,
+    String path, [
+    Map<String, dynamic>? body,
+  ]) async {
+    _readGeneration++;
+    try {
+      return await _request(method, path, body);
+    } finally {
+      // Una lectura iniciada durante la escritura tampoco puede reutilizarse
+      // como la actualizacion posterior a esa operacion.
+      _readGeneration++;
     }
   }
 
@@ -232,6 +242,7 @@ class ApiClient {
 
   void close() {
     _closed = true;
+    _pendingGets.clear();
     _client.close();
   }
 }

@@ -202,7 +202,7 @@ test('S snapshots the farm context and sums only the selected plot balances', as
     assert.equal(data.uso, 'rotacion');
     assert.equal(data.operador_nombre, 'Ana Perez');
     assert.equal(data.lugar_paso, 'Manga norte');
-    assert.deepEqual(data.ubicacion, { latitud: -14.8, longitud: -64.9 });
+    assert.equal(Object.hasOwn(data, 'ubicacion'), false);
     assert.deepEqual(data.tropas_incluidas, ['cria', 'recria']);
     assert.deepEqual(data.tropas_incluidas_nombres, [
         { id: 'cria', nombre: 'Cria', tipo: 'general' },

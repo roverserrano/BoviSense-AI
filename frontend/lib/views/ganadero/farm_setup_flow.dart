@@ -6,7 +6,6 @@ import '../../core/utils/request_id.dart';
 import '../../data/repositories/ganadero_repository.dart';
 import '../../data/services/api_client.dart';
 import '../common/bovisense_ui.dart';
-import 'predio_photos.dart';
 
 typedef _Record = Map<String, dynamic>;
 
@@ -27,7 +26,7 @@ String _usoLabel(String uso) => switch (uso) {
 };
 
 /// Registro guiado de finca, predio, datos complementarios, ganado inicial o
-/// movimiento de ingreso/traslado y fotografías. Cada paso se guarda contra el
+/// movimiento de ingreso/traslado. Cada paso se guarda contra el
 /// backend antes de avanzar; un fallo no borra lo ya registrado.
 class FarmSetupFlow extends StatefulWidget {
   const FarmSetupFlow({
@@ -59,9 +58,6 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
   final _superficie = TextEditingController();
   final _departamento = TextEditingController();
   final _comunidad = TextEditingController();
-  final _referencia = TextEditingController();
-  final _latitud = TextEditingController();
-  final _longitud = TextEditingController();
   final _observaciones = TextEditingController();
   final _newHerdName = TextEditingController();
   final _quantity = TextEditingController();
@@ -82,8 +78,8 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
   late int _step;
 
   List<String> get _steps => widget.hasFarm
-      ? const ['Predio', 'Detalles', 'Ganado', 'Fotos']
-      : const ['Finca', 'Predio', 'Detalles', 'Ganado', 'Fotos'];
+      ? const ['Predio', 'Detalles', 'Ganado']
+      : const ['Finca', 'Predio', 'Detalles', 'Ganado'];
 
   List<Map<String, dynamic>> get _activePredios =>
       widget.predios.where((item) => item['archivado'] != true).toList();
@@ -146,9 +142,6 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
       _superficie,
       _departamento,
       _comunidad,
-      _referencia,
-      _latitud,
-      _longitud,
       _observaciones,
       _newHerdName,
       _quantity,
@@ -197,15 +190,8 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
       'max_tropas': _maxTropas,
       'departamento': pick(_departamento),
       'comunidad': pick(_comunidad),
-      'referencia': pick(_referencia),
       'observaciones': pick(_observaciones),
     };
-    if (pick(_latitud).isNotEmpty) {
-      body['latitud'] = double.parse(_latitud.text.replaceAll(',', '.'));
-    }
-    if (pick(_longitud).isNotEmpty) {
-      body['longitud'] = double.parse(_longitud.text.replaceAll(',', '.'));
-    }
     await _run(() async {
       final response = _predioId == null
           ? await widget.repo.farmPost('/predios', body)
@@ -231,14 +217,14 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
 
   Future<void> _saveHerd() async {
     if (_herdCommitted || _herdChoice == 'skip') {
-      if (mounted) setState(() => _step++);
+      if (mounted) _finish();
       return;
     }
     if (_pendingMovement != null) {
       return _run(() async {
         await _postMovement(Map.of(_pendingMovement!));
         _herdCommitted = true;
-        if (mounted) setState(() => _step++);
+        if (mounted) _finish();
       });
     }
     if (!(_form.currentState?.validate() ?? false)) return;
@@ -249,12 +235,12 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
     if (_herdChoice == 'transfer') {
       return _run(() async {
         await _transferHerd();
-        if (mounted) setState(() => _step++);
+        if (mounted) _finish();
       });
     }
     return _run(() async {
       await _incomingHerd();
-      if (mounted) setState(() => _step++);
+      if (mounted) _finish();
     });
   }
 
@@ -413,9 +399,7 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
                             ? 'Tu primer predio'
                             : stepName == 'Detalles'
                             ? 'Datos complementarios'
-                            : stepName == 'Ganado'
-                            ? 'Ganado del predio'
-                            : 'Fotografías del predio',
+                            : 'Ganado del predio',
                         style: Theme.of(context).textTheme.headlineSmall,
                       ),
                       const SizedBox(height: 8),
@@ -425,10 +409,8 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
                             : stepName == 'Predio'
                             ? 'Registra el lugar donde trabajarás. Puedes crear el predio vacío.'
                             : stepName == 'Detalles'
-                            ? 'Todo es opcional. Ayuda a ubicar el predio cuando vuelvas al campo.'
-                            : stepName == 'Ganado'
-                            ? 'Declara cuántos animales están presentes o traslada ganado ya registrado.'
-                            : 'Hasta tres fotos propias del terreno. Son opcionales y no son evidencia del detector.',
+                            ? 'Todo es opcional. Añade datos de la zona y observaciones del predio.'
+                            : 'Declara cuántos animales están presentes o traslada ganado ya registrado.',
                         style: const TextStyle(color: AppColors.muted),
                       ),
                       const SizedBox(height: 24),
@@ -484,8 +466,6 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
                           _saving
                               ? 'Guardando…'
                               : _step == _steps.length - 1
-                              ? 'Finalizar'
-                              : stepName == 'Fotos'
                               ? 'Finalizar'
                               : 'Continuar',
                         ),
@@ -611,71 +591,6 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
       ),
       const SizedBox(height: 12),
       TextFormField(
-        key: const Key('setup-referencia'),
-        controller: _referencia,
-        enabled: !_saving,
-        maxLength: 240,
-        textCapitalization: TextCapitalization.sentences,
-        decoration: const InputDecoration(
-          labelText: 'Referencia de ubicación (opcional)',
-        ),
-      ),
-      const SizedBox(height: 12),
-      Row(
-        children: [
-          Expanded(
-            child: TextFormField(
-              key: const Key('setup-latitud'),
-              controller: _latitud,
-              enabled: !_saving,
-              keyboardType: const TextInputType.numberWithOptions(
-                decimal: true,
-                signed: true,
-              ),
-              decoration: const InputDecoration(
-                labelText: 'Latitud (opcional)',
-              ),
-              validator: (value) {
-                if ((value ?? '').trim().isEmpty) return null;
-                final parsed = double.tryParse(value!.replaceAll(',', '.'));
-                return parsed == null ||
-                        !parsed.isFinite ||
-                        parsed < -90 ||
-                        parsed > 90
-                    ? 'Entre -90 y 90'
-                    : null;
-              },
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: TextFormField(
-              key: const Key('setup-longitud'),
-              controller: _longitud,
-              enabled: !_saving,
-              keyboardType: const TextInputType.numberWithOptions(
-                decimal: true,
-                signed: true,
-              ),
-              decoration: const InputDecoration(
-                labelText: 'Longitud (opcional)',
-              ),
-              validator: (value) {
-                if ((value ?? '').trim().isEmpty) return null;
-                final parsed = double.tryParse(value!.replaceAll(',', '.'));
-                return parsed == null ||
-                        !parsed.isFinite ||
-                        parsed < -180 ||
-                        parsed > 180
-                    ? 'Entre -180 y 180'
-                    : null;
-              },
-            ),
-          ),
-        ],
-      ),
-      const SizedBox(height: 12),
-      TextFormField(
         key: const Key('setup-observaciones'),
         controller: _observaciones,
         enabled: !_saving,
@@ -688,21 +603,6 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
       ),
     ],
     'Ganado' => _herdFields(),
-    'Fotos' => [
-      if (_predioId == null)
-        const StatusBanner(
-          title: 'El predio todavía no está guardado',
-          description: 'Vuelve al paso anterior y guarda el predio.',
-          tone: StatusBannerTone.error,
-        )
-      else
-        PredioPhotos(predioId: _predioId!),
-      const SizedBox(height: 8),
-      TextButton(
-        onPressed: _saving ? null : _finish,
-        child: const Text('Omitir fotografías por ahora'),
-      ),
-    ],
     _ => const [],
   };
 
@@ -713,7 +613,7 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
         const StatusBanner(
           title: 'Ganado registrado',
           description:
-              'El movimiento ya quedó confirmado. Puedes continuar a las fotografías.',
+              'El movimiento ya quedó confirmado. Puedes finalizar el registro.',
           tone: StatusBannerTone.success,
         )
       else ...[

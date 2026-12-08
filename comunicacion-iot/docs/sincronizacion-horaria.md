@@ -113,10 +113,11 @@ backend; Jetson y ESP32 no. No se agrega operacion completa sin conexion.
 El backend debe tener su reloj sincronizado por el hosting o NTP supervisado.
 Configurar TTL es una tarea de despliegue; no requiere indices compuestos.
 
-La compilacion debug conserva la URL actual `http://127.0.0.1:3000`:
-en un telefono por USB necesita `adb reverse tcp:3000 tcp:3000`. Para campo
-compilar con `--dart-define=API_BASE_URL=https://<backend-actualizado>` y
-comprobar que el telefono alcanza ese servidor sin USB. No basta con instalar
+La app usa por defecto `https://bovi-sense-ai.vercel.app`, tambien en debug.
+Para otro servidor, compilar con `--dart-define=API_BASE_URL=https://<backend-actualizado>`.
+La depuracion local mediante `frontend/run_usb.sh` selecciona `127.0.0.1:3000`
+y configura `adb reverse`. Comprobar que el telefono alcanza el servidor
+de produccion sin USB. No basta con instalar
 el APK si el backend o el firmware siguen en una version anterior.
 
 Conservar versiones anteriores para revertir el conjunto compatible sin borrar

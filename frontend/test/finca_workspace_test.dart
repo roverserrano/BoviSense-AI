@@ -100,6 +100,9 @@ class FakeFarmRepository implements GanaderoRepository {
   Completer<void>? movementGate;
   int countQueries = 0;
   int farmQueries = 0;
+  int lastCountQueries = 0;
+  final getPaths = <String>[];
+  bool legacyBackend = false;
   int legacyQuantity = 999;
   FakeFarmRepository? globalSession;
 
@@ -110,16 +113,28 @@ class FakeFarmRepository implements GanaderoRepository {
 
   @override
   Future<Record> farmGet(String path) async {
+    getPaths.add(path);
     if (path == '/finca') farmQueries++;
     if (path == failGet) throw Exception('Sin conexión');
     if (path == malformedGet) return {};
+    if (path == '/conteos/ultimos-por-predio') {
+      lastCountQueries++;
+      if (legacyBackend) {
+        throw ApiException('Ruta no encontrada.', statusCode: 404, path: path);
+      }
+      return {
+        'conteos': [
+          for (final entry in lastCounts.entries)
+            {...entry.value, 'predio_id': entry.key},
+        ],
+      };
+    }
     if (path.startsWith('/conteos?')) {
       final id = Uri.parse(path).queryParameters['predio_id'];
       return {
         'conteos': [if (lastCounts[id] != null) Map.of(lastCounts[id]!)],
       };
     }
-    if (path.endsWith('/fotos')) return {'fotos': <dynamic>[]};
     if (path.startsWith('/predios/')) {
       final id = path.split('/').last;
       return {'predio': Map.of(predios.firstWhere((item) => item['id'] == id))};
@@ -356,12 +371,21 @@ Future<void> pumpSetup(
   List<Record> tropas = const [],
   List<Record> existencias = const [],
 }) async {
+  final navigator = GlobalKey<NavigatorState>();
   await tester.pumpWidget(
     Provider<GanaderoRepository>.value(
       value: repo,
       child: MaterialApp(
+        navigatorKey: navigator,
         theme: phoneTheme(),
-        home: FarmSetupFlow(
+        home: const Scaffold(body: Text('Registro cerrado')),
+      ),
+    ),
+  );
+  unawaited(
+    navigator.currentState!.push<bool>(
+      MaterialPageRoute(
+        builder: (_) => FarmSetupFlow(
           repo: repo,
           hasFarm: hasFarm,
           initialFarmName: 'Nombre anterior',
@@ -523,7 +547,7 @@ void main() {
   });
 
   testWidgets(
-    'setup rejects negative area, nonfinite coordinates and fractional cattle before writing',
+    'setup rejects negative area and fractional cattle without retired fields',
     (tester) async {
       final repo = FakeFarmRepository();
       await pumpSetup(tester, repo, hasFarm: true);
@@ -547,11 +571,9 @@ void main() {
         '12,5',
       );
       await tapVisible(tester, find.text('Continuar'));
-      await tester.enterText(find.byKey(const Key('setup-latitud')), 'NaN');
-      await tapVisible(tester, find.text('Continuar'));
-      expect(find.text('Entre -90 y 90'), findsOneWidget);
-      expect(repo.calls, isEmpty);
-      await tester.enterText(find.byKey(const Key('setup-latitud')), '-17.25');
+      expect(find.byKey(const Key('setup-latitud')), findsNothing);
+      expect(find.byKey(const Key('setup-longitud')), findsNothing);
+      expect(find.byKey(const Key('setup-referencia')), findsNothing);
       await tapVisible(tester, find.text('Continuar'));
       await tester.enterText(
         find.byKey(const Key('setup-herd-name')),
@@ -561,7 +583,7 @@ void main() {
         find.byKey(const Key('setup-herd-quantity')),
         '1.5',
       );
-      await tapVisible(tester, find.text('Continuar'));
+      await tapVisible(tester, find.text('Finalizar'));
       expect(
         find.text('Ingresa una cantidad entera mayor que cero'),
         findsOneWidget,
@@ -569,6 +591,30 @@ void main() {
       expect(repo.calls.map((call) => call.path).toList(), ['/predios']);
     },
   );
+
+  testWidgets('setup finishes an empty plot without a photo step', (
+    tester,
+  ) async {
+    final repo = FakeFarmRepository();
+    await pumpSetup(tester, repo, hasFarm: true);
+    expect(find.text('Paso 1 de 3'), findsOneWidget);
+    await tester.enterText(find.byKey(const Key('setup-plot-name')), 'Vacío');
+    await tester.enterText(
+      find.byKey(const Key('setup-plot-municipio')),
+      'Trinidad',
+    );
+    await tester.enterText(find.byKey(const Key('setup-plot-superficie')), '5');
+    await tapVisible(tester, find.text('Continuar'));
+    expect(find.text('Paso 2 de 3'), findsOneWidget);
+    await tapVisible(tester, find.text('Continuar'));
+    expect(find.text('Paso 3 de 3'), findsOneWidget);
+    await tapVisible(tester, find.text('Registrar ganado después'));
+    await tapVisible(tester, find.text('Finalizar'));
+    expect(find.byType(FarmSetupFlow), findsNothing);
+    expect(find.text('Registro cerrado'), findsOneWidget);
+    expect(repo.calls.map((call) => call.path).toList(), ['/predios']);
+    expect(repo.predios.last['nombre'], 'Vacío');
+  });
 
   testWidgets(
     'setup initial engorda stays initial and a lost response retries without another herd',
@@ -608,10 +654,10 @@ void main() {
         'Engorda inicial',
       );
       await tester.enterText(find.byKey(const Key('setup-herd-quantity')), '8');
-      await tapVisible(tester, find.text('Continuar'));
+      await tapVisible(tester, find.text('Finalizar'));
       expect(find.text('Movimiento pendiente de confirmación'), findsOneWidget);
-      await tapVisible(tester, find.text('Continuar'));
-      expect(find.text('Fotografías del predio'), findsOneWidget);
+      await tapVisible(tester, find.text('Finalizar'));
+      expect(find.byType(FarmSetupFlow), findsNothing);
       expect(repo.calls.where((call) => call.path == '/tropas'), hasLength(1));
       final requests = repo.calls
           .where((call) => call.path == '/movimientos')
@@ -628,7 +674,7 @@ void main() {
   ) async {
     final repo = FakeFarmRepository();
     await pumpSetup(tester, repo);
-    expect(find.text('Paso 1 de 5'), findsOneWidget);
+    expect(find.text('Paso 1 de 4'), findsOneWidget);
     await tapVisible(tester, find.text('Continuar'));
     expect(repo.calls.last.path, '/finca');
     expect(find.text('Tu primer predio'), findsOneWidget);
@@ -646,8 +692,12 @@ void main() {
     );
     await tapVisible(tester, find.text('Continuar'));
     expect(find.text('Datos complementarios'), findsOneWidget);
-    await tester.enterText(find.byKey(const Key('setup-latitud')), '-14.8');
-    await tester.enterText(find.byKey(const Key('setup-longitud')), '-64.9');
+    expect(find.text('Paso 3 de 4'), findsOneWidget);
+    expect(find.byKey(const Key('setup-latitud')), findsNothing);
+    expect(find.byKey(const Key('setup-longitud')), findsNothing);
+    expect(find.byKey(const Key('setup-referencia')), findsNothing);
+    await tester.enterText(find.byKey(const Key('setup-departamento')), 'Beni');
+    await tester.enterText(find.byKey(const Key('setup-comunidad')), 'Palmar');
     await tapVisible(tester, find.text('Continuar'));
     expect(find.text('Ganado del predio'), findsOneWidget);
     await tester.enterText(
@@ -655,14 +705,16 @@ void main() {
       'Terneras',
     );
     await tester.enterText(find.byKey(const Key('setup-herd-quantity')), '14');
-    await tapVisible(tester, find.text('Continuar'));
-    expect(find.text('Fotografías del predio'), findsOneWidget);
-    await tapVisible(tester, find.text('Omitir fotografías por ahora'));
+    await tapVisible(tester, find.text('Finalizar'));
+    expect(find.byType(FarmSetupFlow), findsNothing);
     final plotCall = repo.calls.firstWhere((call) => call.path == '/predios');
     expect(plotCall.body['nombre'], 'Potrero Este');
     expect(plotCall.body['superficie_ha'], 12.5);
-    expect(plotCall.body['latitud'], -14.8);
-    expect(plotCall.body['longitud'], -64.9);
+    expect(plotCall.body['departamento'], 'Beni');
+    expect(plotCall.body['comunidad'], 'Palmar');
+    for (final field in ['latitud', 'longitud', 'referencia', 'fotos']) {
+      expect(plotCall.body.containsKey(field), isFalse);
+    }
     final herdCall = repo.calls.firstWhere((call) => call.path == '/tropas');
     expect(herdCall.body['nombre'], 'Terneras');
     final movement = repo.calls.firstWhere(
@@ -723,8 +775,8 @@ void main() {
         find.byKey(const Key('setup-transfer-quantity')),
         '5',
       );
-      await tapVisible(tester, find.text('Continuar'));
-      await tapVisible(tester, find.text('Omitir fotografías por ahora'));
+      await tapVisible(tester, find.text('Finalizar'));
+      expect(find.byType(FarmSetupFlow), findsNothing);
       final movement = repo.calls.firstWhere(
         (call) => call.path == '/movimientos',
       );
@@ -1153,6 +1205,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    for (final label in ['Latitud', 'Longitud', 'Referencia', 'Fotografías']) {
+      expect(find.textContaining(label), findsNothing);
+    }
     await selectDropdown(
       tester,
       find.byKey(const Key('predio-max-tropas')),
@@ -1160,6 +1215,9 @@ void main() {
     );
     await tapVisible(tester, find.text('Guardar cambios'));
     expect(repo.calls.single.body['max_tropas'], 1);
+    for (final field in ['latitud', 'longitud', 'referencia', 'fotos']) {
+      expect(repo.calls.single.body.containsKey(field), isFalse);
+    }
   });
 
   testWidgets('outgoing quantities cannot exceed stock', (tester) async {
@@ -1413,10 +1471,47 @@ void main() {
     },
   );
 
+  testWidgets('latest count lookup uses one request for several plots', (
+    tester,
+  ) async {
+    final repo = FakeFarmRepository();
+    for (var index = 3; index <= 8; index++) {
+      repo.predios.add({
+        ...repo.predios.first,
+        'id': 'p$index',
+        'nombre': 'Predio $index',
+      });
+    }
+    await pumpFarm(tester, repo);
+    expect(repo.lastCountQueries, 1);
+    expect(repo.getPaths, hasLength(6));
+    expect(
+      repo.getPaths.where((path) => path.startsWith('/conteos?')),
+      isEmpty,
+    );
+    expect(find.text('Último conteo: 12 cabezas'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('failed batch history keeps stock usable and can retry', (
+    tester,
+  ) async {
+    final repo = FakeFarmRepository()..failGet = '/conteos/ultimos-por-predio';
+    await pumpFarm(tester, repo);
+    expect(find.text('15 cabezas declaradas en la finca'), findsOneWidget);
+    expect(find.text('No se pudo consultar último conteo'), findsWidgets);
+    expect(find.text('Último conteo: 0 cabezas'), findsNothing);
+    repo.failGet = null;
+    await tapVisible(tester, find.text('Reintentar último conteo').first);
+    expect(find.text('Último conteo: 12 cabezas'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'last count includes date and scope, and a failed plot query remains retryable',
     (tester) async {
       final repo = FakeFarmRepository()
+        ..legacyBackend = true
         ..failGet = '/conteos?predio_id=p1&limit=1';
       await pumpFarm(tester, repo);
       expect(find.text('15 cabezas declaradas en la finca'), findsOneWidget);
@@ -1429,6 +1524,37 @@ void main() {
       expect(find.text('Alcance: todo el predio'), findsOneWidget);
     },
   );
+
+  testWidgets('setup details phone render only shows retained fields', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await pumpSetup(tester, FakeFarmRepository(), hasFarm: true);
+    await tester.enterText(
+      find.byKey(const Key('setup-plot-name')),
+      'Naranjal',
+    );
+    await tester.enterText(
+      find.byKey(const Key('setup-plot-municipio')),
+      'San Carlos',
+    );
+    await tester.enterText(
+      find.byKey(const Key('setup-plot-superficie')),
+      '40',
+    );
+    await tapVisible(tester, find.text('Continuar'));
+    expect(find.byKey(const Key('setup-departamento')), findsOneWidget);
+    expect(find.byKey(const Key('setup-comunidad')), findsOneWidget);
+    expect(find.byKey(const Key('setup-observaciones')), findsOneWidget);
+    await expectLater(
+      find.byType(Scaffold).last,
+      matchesGoldenFile('goldens/predio_setup_details.png'),
+    );
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('workspace phone render with two predios', (tester) async {
     tester.view.physicalSize = const Size(412, 1040);

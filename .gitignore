@@ -161,3 +161,18 @@ DESIGN.md
 # Configuracion publica de cliente Firebase, reglas, indices, manifests y
 # lockfiles se conservan: no son las claves privadas de Firebase Admin SDK.
 # .gitignore no deja de rastrear archivos que ya estaban versionados.
+
+
+
+# Documentos y recursos de defensa
+/.defensa-build/
+/.defensa-redesign/
+/.defensa-tribunal/
+/.defensa-tutor/
+/entregables/
+
+# Documento de grado
+/PROYECTO DE GRADO ROVER SERRANO QUIROZ.pdf
+
+# Imágenes de pruebas
+/frontend/test/goldens/predio_setup_details.png

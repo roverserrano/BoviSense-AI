@@ -34,7 +34,7 @@ class _EstadoDispositivoPageState extends State<EstadoDispositivoPage> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      context.read<GanaderoViewModel>().loadDashboard();
+      context.read<GanaderoViewModel>().loadDashboard(refresh: false);
     });
   }
 

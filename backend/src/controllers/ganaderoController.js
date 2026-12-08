@@ -113,7 +113,8 @@ function mapContext(data) {
         municipio: data.municipio ?? null,
         superficie_ha: data.superficie_ha ?? null,
         uso: data.uso ?? null,
-        ...Object.fromEntries(['ubicacion', 'departamento', 'comunidad', 'referencia', 'latitud', 'longitud']
+        ...(typeof data.ubicacion === 'string' ? { ubicacion: data.ubicacion } : {}),
+        ...Object.fromEntries(['departamento', 'comunidad']
             .filter(key => data[key] !== undefined).map(key => [key, data[key]])),
         operador_nombre: data.operador_nombre ?? '',
         tropas_incluidas: data.tropas_incluidas ?? [],
@@ -407,6 +408,26 @@ function buildAlertData(diferencia) {
     };
 }
 
+// Una sola lectura por origen para todas las tarjetas; evita recorrer el
+// historial completo una vez por predio. La subcoleccion actual prevalece.
+async function ultimosConteosPorPredio(req, res) {
+    try {
+        const { conteosRef } = getRefs(req.user.uid);
+        const [current, legacy] = await Promise.all([
+            conteosRef.get(), db.collection('Conteos').where('uid', '==', req.user.uid).get(),
+        ]);
+        const canonical = new Map([...legacy.docs, ...current.docs].map(doc => [doc.id, doc]));
+        const latest = new Map();
+        for (const doc of canonical.values()) {
+            const predioId = doc.data()?.predio_id;
+            if (typeof predioId !== 'string' || !predioId) continue;
+            const previous = latest.get(predioId);
+            if (!previous || compareDocs(doc, previous, 'fecha_hora_inicio') < 0) latest.set(predioId, doc);
+        }
+        return res.json({ conteos: [...latest.values()].map(mapConteo) });
+    } catch (error) { return respondError(res, error); }
+}
+
 async function obtenerDashboard(req, res) {
     try {
         const refs = getRefs(req.user.uid);
@@ -618,7 +639,7 @@ async function sincronizarHora(req, res) {
 
 module.exports = {
     obtenerDashboard, obtenerConfiguracion, guardarConfiguracion, obtenerDispositivo,
-    registrarConteoReal, listarConteos, obtenerConteoDetalle, listarAlertas,
+    registrarConteoReal, listarConteos, ultimosConteosPorPredio, obtenerConteoDetalle, listarAlertas,
     marcarAlertaLeida, obtenerContextoConteo, obtenerSesionActiva,
     emitirComando, verificarRespuesta, sincronizarHora,
 };

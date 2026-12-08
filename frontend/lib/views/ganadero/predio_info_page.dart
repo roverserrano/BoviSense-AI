@@ -10,7 +10,6 @@ import '../../data/services/esp32_ble_bridge_service.dart';
 import '../common/bovisense_ui.dart';
 import 'finca_workspace_page.dart';
 import 'ganadero_nav.dart';
-import 'predio_photos.dart';
 import 'widgets/ganadero_widgets.dart';
 
 class PredioInfoPage extends StatefulWidget {
@@ -28,7 +27,6 @@ class _PredioInfoPageState extends State<PredioInfoPage> {
   bool _loading = true;
   bool _loadingMore = false;
   bool _editing = false;
-  int _photoEpoch = 0;
   String? _error;
   String? _cursor;
 
@@ -60,32 +58,31 @@ class _PredioInfoPageState extends State<PredioInfoPage> {
       _error = null;
     });
     try {
-      final predio = more ? _predio! : await _repo.obtenerPredio(id);
-      final response = await _repo.listarMovimientos(
-        predioId: id,
-        cursor: more ? _cursor : null,
-        limit: 20,
-      );
+      final values = await Future.wait([
+        if (!more) _repo.obtenerPredio(id),
+        _repo.listarMovimientos(
+          predioId: id,
+          cursor: more ? _cursor : null,
+          limit: 20,
+        ),
+        if (!more) ...[_repo.farmGet('/predios'), _repo.farmGet('/tropas')],
+      ]);
+      final predio = more ? _predio! : values[0];
+      final response = values[more ? 0 : 1];
       final items = (response['movimientos'] as List? ?? [])
           .map((item) => Map<String, dynamic>.from(item as Map))
           .toList();
-      final lists = more
-          ? null
-          : await Future.wait([
-              _repo.farmGet('/predios'),
-              _repo.farmGet('/tropas'),
-            ]);
       if (!mounted) return;
       _repo.updateSelectedPredio(predio);
       setState(() {
         _predio = predio;
         _movimientos = more ? [..._movimientos, ...items] : items;
         _cursor = response['next_cursor'] as String?;
-        if (lists != null) {
-          _predios = (lists[0]['predios'] as List)
+        if (!more) {
+          _predios = (values[2]['predios'] as List)
               .map((item) => Map<String, dynamic>.from(item as Map))
               .toList();
-          _tropas = (lists[1]['tropas'] as List)
+          _tropas = (values[3]['tropas'] as List)
               .map((item) => Map<String, dynamic>.from(item as Map))
               .toList();
         }
@@ -123,7 +120,6 @@ class _PredioInfoPageState extends State<PredioInfoPage> {
     if (!mounted) return;
     setState(() {
       _editing = false;
-      if (changed == true) _photoEpoch++;
     });
     if (changed == true) await _load();
   }
@@ -208,13 +204,10 @@ class _PredioInfoPageState extends State<PredioInfoPage> {
                         'Municipio / localidad': predio['municipio'],
                         'Departamento': predio['departamento'],
                         'Comunidad / zona': predio['comunidad'],
-                        'Referencia': predio['referencia'],
                         'Superficie (ha)': predio['superficie_ha'],
                         'Uso': _usoLabel((predio['uso'] ?? '').toString()),
                         'Ocupación autorizada':
                             '${predioMaxTropas(predio)} tropa(s)',
-                        'Latitud': predio['latitud'],
-                        'Longitud': predio['longitud'],
                         'Observaciones': predio['observaciones'],
                       }.entries)
                         if (entry.value != null &&
@@ -264,12 +257,6 @@ class _PredioInfoPageState extends State<PredioInfoPage> {
                     ],
                   ),
                 ),
-                const SizedBox(height: 16),
-                if (_predioId != null)
-                  PredioPhotos(
-                    key: ValueKey('predio-photos-$_photoEpoch'),
-                    predioId: _predioId!,
-                  ),
               ],
               const SizedBox(height: 20),
               const SectionTitle(text: 'Movimientos relacionados'),
