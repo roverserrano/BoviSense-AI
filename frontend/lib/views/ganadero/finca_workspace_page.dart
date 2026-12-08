@@ -300,7 +300,15 @@ class _FincaWorkspacePageState extends State<FincaWorkspacePage>
   }
 
   Future<void> _editTropa([_Record? item]) async {
-    await _edit(TropaEditor(repo: _repo, item: item));
+    await _edit(
+      TropaEditor(
+        repo: _repo,
+        item: item,
+        predios: _data?.predios ?? const [],
+        tropas: _data?.tropas ?? const [],
+        existencias: _data?.stock ?? const [],
+      ),
+    );
   }
 
   void _movement(_Record predio) =>
@@ -900,6 +908,7 @@ abstract class _SavingState<T extends StatefulWidget> extends State<T> {
 
   Future<void> save(Future<void> Function() action) async {
     if (saving || !(form.currentState?.validate() ?? true)) return;
+    FocusManager.instance.primaryFocus?.unfocus();
     setState(() {
       saving = true;
       error = null;
@@ -927,7 +936,7 @@ abstract class _SavingState<T extends StatefulWidget> extends State<T> {
     String label = 'Guardar cambios',
     bool locked = false,
   }) => PopScope(
-    canPop: !saving,
+    canPop: !saving && !locked,
     child: Scaffold(
       appBar: AppTopBar(titleText: title),
       body: SafeArea(
@@ -1123,9 +1132,9 @@ class _NameFormState extends State<_NameForm> {
 }
 
 class PredioEditor extends StatefulWidget {
-  const PredioEditor({super.key, required this.repo, this.item});
+  const PredioEditor({super.key, required this.repo, required this.item});
   final GanaderoRepository repo;
-  final Map<String, dynamic>? item;
+  final Map<String, dynamic> item;
   @override
   State<PredioEditor> createState() => _PredioEditorState();
 }
@@ -1141,9 +1150,9 @@ class _PredioEditorState extends _SavingState<PredioEditor> {
   };
   late final _controllers = {
     for (final key in _labels.keys)
-      key: TextEditingController(text: (widget.item?[key] ?? '').toString()),
+      key: TextEditingController(text: (widget.item[key] ?? '').toString()),
   };
-  late String _uso = (widget.item?['uso'] ?? 'rotacion').toString();
+  late String _uso = (widget.item['uso'] ?? 'mixto').toString();
   late int _maxTropas = predioMaxTropas(widget.item);
 
   @override
@@ -1164,18 +1173,13 @@ class _PredioEditorState extends _SavingState<PredioEditor> {
       'uso': _uso,
       'max_tropas': _maxTropas,
     };
-    if (widget.item == null) {
-      await widget.repo.farmPost('/predios', body);
-    } else {
-      // PUT parcial: el archivado conserva su operacion independiente.
-      await widget.repo.farmPut(_itemPath('/predios', widget.item!), body);
-    }
+    await widget.repo.farmPut(_itemPath('/predios', widget.item), body);
   });
 
   @override
   Widget build(BuildContext context) => editor(
-    title: widget.item == null ? 'Nuevo predio' : 'Editar predio',
-    label: widget.item == null ? 'Crear predio' : 'Guardar cambios',
+    title: 'Editar predio',
+    label: 'Guardar cambios',
     onSave: _save,
     fields: [
       DropdownButtonFormField<int>(
@@ -1239,43 +1243,140 @@ class _PredioEditorState extends _SavingState<PredioEditor> {
 }
 
 class TropaEditor extends StatefulWidget {
-  const TropaEditor({super.key, required this.repo, this.item});
+  const TropaEditor({
+    super.key,
+    required this.repo,
+    this.item,
+    this.predios = const [],
+    this.tropas = const [],
+    this.existencias = const [],
+  });
   final GanaderoRepository repo;
   final Map<String, dynamic>? item;
+  final List<Map<String, dynamic>> predios;
+  final List<Map<String, dynamic>> tropas;
+  final List<Map<String, dynamic>> existencias;
   @override
   State<TropaEditor> createState() => _TropaEditorState();
 }
 
 class _TropaEditorState extends _SavingState<TropaEditor> {
-  late final _name = TextEditingController(
+  late final _nameController = TextEditingController(
     text: (widget.item?['nombre'] ?? '').toString(),
   );
+  final _quantity = TextEditingController();
   late String _tipo = _tropaTipo(widget.item);
+  String _mode = 'inicial';
+  String? _destination;
+  String? _source;
+  _Record? _pending;
+
+  List<_Record> get _origins => widget.existencias.where((row) {
+    if ((row['cantidad'] as num? ?? 0) <= 0) return false;
+    final plots = widget.predios.where(
+      (p) => _id(p) == row['predio_id'] && p['archivado'] != true,
+    );
+    final herds = widget.tropas.where((t) => _id(t) == row['tropa_id']);
+    return plots.isNotEmpty &&
+        herds.isNotEmpty &&
+        _transferTypeAllowed(_tropaTipo(herds.first), _tipo);
+  }).toList();
+  String _sourceKey(_Record row) => '${row['predio_id']}|${row['tropa_id']}';
+  _Record? get _origin {
+    final rows = _origins.where((row) => _sourceKey(row) == _source);
+    return rows.isEmpty ? null : rows.first;
+  }
+
+  List<_Record> get _destinations => widget.predios
+      .where(
+        (plot) =>
+            plot['archivado'] != true &&
+            _plotAccepts(plot, _tipo) &&
+            (_mode != 'traslado' || _id(plot) != _origin?['predio_id']) &&
+            predioPuedeRecibir(plot, widget.existencias, '__nueva_tropa__'),
+      )
+      .toList();
+  int get _available => (_origin?['cantidad'] as num? ?? 0).toInt();
+  bool get _fullTransfer {
+    if (_mode != 'traslado' || _origin == null) return false;
+    final plot = widget.predios.firstWhere(
+      (p) => _id(p) == _origin!['predio_id'],
+    );
+    final herd = widget.tropas.firstWhere(
+      (t) => _id(t) == _origin!['tropa_id'],
+    );
+    return predioMaxTropas(plot) == 1 &&
+        !(_tropaTipo(herd) == 'general' && _tipo == 'engorda');
+  }
+
+  String _label(List<_Record> items, dynamic id) =>
+      items.where((item) => _id(item) == id).map(_name).firstOrNull ??
+      id.toString();
+
+  void _normalize() {
+    if (!_origins.any((row) => _sourceKey(row) == _source)) _source = null;
+    if (!_destinations.any((plot) => _id(plot) == _destination)) {
+      _destination = null;
+    }
+    _quantity.text = _fullTransfer ? '$_available' : '';
+  }
 
   @override
   void dispose() {
-    _name.dispose();
+    _nameController.dispose();
+    _quantity.dispose();
     super.dispose();
   }
 
   Future<void> _save() => save(() async {
-    final body = {'nombre': _name.text.trim(), 'tipo': _tipo};
-    if (widget.item == null) {
-      await widget.repo.farmPost('/tropas', body);
-    } else {
-      await widget.repo.farmPut(_itemPath('/tropas', widget.item!), body);
+    if (widget.item != null) {
+      await widget.repo.farmPut(_itemPath('/tropas', widget.item!), {
+        'nombre': _nameController.text.trim(),
+        'tipo': _tipo,
+      });
+      return;
+    }
+    _pending ??= {
+      'request_id': newRequestId(),
+      'nombre': _nameController.text.trim(),
+      'tipo': _tipo,
+      'ganado': {
+        'predio_id': _destination,
+        'cantidad': int.parse(_quantity.text.trim(), radix: 10),
+        if (_mode == 'traslado') ...{
+          'origen_predio_id': _origin!['predio_id'],
+          'origen_tropa_id': _origin!['tropa_id'],
+        },
+      },
+    };
+    try {
+      await widget.repo.farmPost('/tropas', Map.of(_pending!));
+    } on ApiException catch (cause) {
+      if ([400, 401, 403, 404, 409, 422].contains(cause.statusCode)) {
+        _pending = null;
+      }
+      rethrow;
     }
   });
 
   @override
   Widget build(BuildContext context) => editor(
     title: widget.item == null ? 'Nueva tropa' : 'Editar tropa',
-    label: widget.item == null ? 'Crear tropa' : 'Guardar cambios',
+    label: widget.item == null
+        ? 'Crear tropa y asignar ganado'
+        : 'Guardar cambios',
+    locked: _pending != null,
     onSave: _save,
     fields: [
+      if (_pending != null)
+        const StatusBanner(
+          title: 'Registro pendiente de confirmación',
+          description:
+              'Reintenta con los mismos datos para evitar duplicar ganado.',
+        ),
       TextFormField(
         key: const Key('herd-name'),
-        controller: _name,
+        controller: _nameController,
         decoration: const InputDecoration(labelText: 'Nombre de la tropa'),
         maxLength: 120,
         textCapitalization: TextCapitalization.sentences,
@@ -1290,14 +1391,124 @@ class _TropaEditorState extends _SavingState<TropaEditor> {
           DropdownMenuItem(value: 'general', child: Text('Tropa general')),
           DropdownMenuItem(value: 'engorda', child: Text('Engorda')),
         ],
-        onChanged: (value) => setState(() => _tipo = value ?? 'general'),
+        onChanged: (value) => setState(() {
+          _tipo = value ?? 'general';
+          _normalize();
+        }),
       ),
       const SizedBox(height: 12),
+      if (widget.item == null) ...[
+        DropdownButtonFormField<String>(
+          key: const Key('herd-entry-mode'),
+          initialValue: _mode,
+          decoration: const InputDecoration(labelText: 'Origen del ganado'),
+          items: const [
+            DropdownMenuItem(
+              value: 'inicial',
+              child: Text('Ganado no registrado'),
+            ),
+            DropdownMenuItem(
+              value: 'traslado',
+              child: Text('Ganado ya registrado'),
+            ),
+          ],
+          onChanged: (value) => setState(() {
+            _mode = value ?? 'inicial';
+            _normalize();
+          }),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          _mode == 'traslado'
+              ? 'Se descontará del origen. El total de la finca se conserva.'
+              : 'Declara solo animales que no estén en otra tropa registrada. El total de la finca aumentará.',
+        ),
+        const SizedBox(height: 12),
+        if (_mode == 'traslado') ...[
+          DropdownButtonFormField<String>(
+            key: ValueKey('herd-origin-$_tipo-$_source'),
+            initialValue: _source,
+            isExpanded: true,
+            decoration: const InputDecoration(
+              labelText: 'Tropa y predio de origen',
+            ),
+            items: [
+              for (final row in _origins)
+                DropdownMenuItem(
+                  value: _sourceKey(row),
+                  child: Text(
+                    '${_label(widget.tropas, row['tropa_id'])} · ${_label(widget.predios, row['predio_id'])}',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+            ],
+            onChanged: (value) => setState(() {
+              _source = value;
+              _normalize();
+            }),
+            validator: (value) => value == null
+                ? 'Selecciona una tropa con ganado disponible'
+                : null,
+          ),
+          const SizedBox(height: 12),
+        ],
+        DropdownButtonFormField<String>(
+          key: ValueKey(
+            'herd-destination-$_tipo-$_mode-$_source-$_destination',
+          ),
+          initialValue: _destination,
+          isExpanded: true,
+          decoration: const InputDecoration(labelText: 'Predio de asignación'),
+          items: [
+            for (final plot in _destinations)
+              DropdownMenuItem(
+                value: _id(plot),
+                child: Text(_name(plot), overflow: TextOverflow.ellipsis),
+              ),
+          ],
+          onChanged: (value) => setState(() => _destination = value),
+          validator: (value) => value == null
+              ? 'Selecciona un predio compatible con cupo disponible'
+              : null,
+        ),
+        if (_destinations.isEmpty)
+          const Text(
+            'No hay un predio compatible con cupo libre. Revisa el uso y la ocupación autorizada del predio.',
+          ),
+        const SizedBox(height: 12),
+        TextFormField(
+          key: const Key('herd-quantity'),
+          controller: _quantity,
+          readOnly: _fullTransfer,
+          keyboardType: TextInputType.number,
+          decoration: InputDecoration(
+            labelText: 'Cantidad de bovinos',
+            helperText: _mode == 'traslado'
+                ? 'Disponible: $_available cabezas'
+                : 'Cantidad inicial, mayor que cero',
+          ),
+          validator: (value) {
+            final amount = int.tryParse((value ?? '').trim(), radix: 10);
+            if (amount == null || amount <= 0) {
+              return 'Ingresa una cantidad entera mayor que cero';
+            }
+            if (amount > 1000000) return 'El límite es de 1000000 cabezas';
+            if (_mode == 'traslado' && amount > _available) {
+              return 'Solo hay $_available cabezas disponibles';
+            }
+            if (_fullTransfer && amount != _available) {
+              return 'Este origen exige trasladar toda su existencia local';
+            }
+            return null;
+          },
+        ),
+      ] else
+        const Text(
+          'Las cantidades se modifican mediante movimientos, no al editar el nombre o tipo de la tropa.',
+        ),
+      const SizedBox(height: 12),
       const Text(
-        'Una tropa general solo puede estar en predios de rotación o mixtos. '
-        'Una tropa de engorda solo en predios de engorda o mixtos. '
-        'Los predios mixtos aceptan ambas. Si la tropa ya tiene existencias, '
-        'traslada primero el ganado que quede en predios incompatibles.',
+        'Rotación admite tropa general; engorda admite engorda; mixto admite ambas. Los cupos se cuentan por tropas con saldo positivo.',
         style: TextStyle(color: AppColors.muted),
       ),
     ],
@@ -1341,6 +1552,7 @@ class _MovementEditorState extends _SavingState<_MovementEditor> {
       _type = _sourceType == 'engorda' ? 'venta' : 'compra';
     }
     _destTropa = _tropa.isEmpty ? null : _tropa;
+    _normalizeSourceTropa();
   }
 
   @override

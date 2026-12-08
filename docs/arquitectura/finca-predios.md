@@ -25,8 +25,8 @@ sobreocupados pueden retirar ganado mediante ventas, bajas, ajustes negativos
 o traslado completo de una tropa; se rechazan nuevas entradas hasta resolver
 la ocupación. Los historiales y saldos anteriores se conservan.
 
-Verificación de inventario y controles de formularios: 39 pruebas del servicio,
-19 de integración con Auth/Firestore emulados (incluida concurrencia real de
+Verificación de inventario y controles de formularios: 47 pruebas del servicio,
+23 de integración con Auth/Firestore emulados (incluida concurrencia real de
 dos entradas al mismo predio) y pruebas de widget de los selectores, cantidades,
 registro guiado, reintentos y envío doble. Las pruebas de traslado ordinario
 parcial usan predios de dos cupos; se verifica la excepción parcial general →
@@ -78,8 +78,8 @@ Un envío en curso bloquea interacciones repetidas. Cuando hay timeout o un
 error de servidor incierto, los datos y `request_id` permanecen congelados
 para confirmar el mismo movimiento. Un rechazo explícito de validación o
 conflicto libera la edición; el servidor vuelve a validar existencias reales.
-El asistente reintenta el movimiento pendiente sin crear otra tropa. Tras
-crear una tropa, sus campos de identidad permanecen fijos durante ese paso.
+El asistente confirma el alta y su movimiento de forma atómica al finalizar;
+un reintento conserva el mismo contenido e identificador de solicitud.
 
 Los movimientos usan un `request_id` de 32 hexadecimales, validación del mismo
 contenido al reintentar y transacciones. Un traslado conserva el total de la
@@ -169,7 +169,7 @@ Ejecutar unitarias de backend, integración con emuladores Auth/Firestore,
 `flutter analyze` y `flutter test`. Comprobar transferencias parciales,
 reintentos, autorización cruzada, bloqueo durante conteo, independencia entre
 predios y persistencia del contexto histórico. Verificar que el registro de un
-predio vacío finaliza sin pasos adicionales y que los campos retirados se
+predio o tropa sin ganado se rechaza sin crear documentos parciales y que los campos retirados se
 rechazan sin borrar los datos heredados. Compartir PDF y BLE/Jetson se
 comprueban en Android con autorización del operador.
 
@@ -295,7 +295,8 @@ de inferencia ni una medición de precisión del detector.
 
 Agregar un predio tiene tres pasos: predio, datos complementarios y ganado.
 Crear la primera finca añade el paso inicial de nombre de finca (cuatro pasos).
-Finalizar guarda el ganado o permite dejar el predio vacío y vuelve al listado.
+Finalizar guarda el predio con su ganado y vuelve al listado. La opción de
+omitir el ganado fue retirada en la revisión de validaciones del 2026-12-08.
 No se solicitan coordenadas, referencia ni fotografías. Se conservan
 municipio/localidad, superficie, uso, cupos, departamento, comunidad,
 observaciones y todas las reglas de inventario y conteo.
@@ -347,6 +348,76 @@ posterior a una escritura no comparta la petición anterior. No se han medido
 FPS ni tiempos reales en teléfono ni en Vercel. El endpoint conjunto todavía
 recorre los conteos propios y heredados del usuario una vez por carga; historiales
 muy grandes requerirían evaluar un resumen persistido con pruebas adicionales.
+
+## Altas con inventario obligatorio — 2026-12-08
+
+Una nueva tropa exige nombre, tipo, cantidad entera entre 1 y 1.000.000 y un
+predio compatible con cupo. Un predio nuevo exige superficie mayor que cero y
+su primera asignación positiva. No se persiste el predio al avanzar entre los
+pasos de datos: se confirma al finalizar, junto con la tropa si es nueva, su
+existencia y un movimiento. La finca puede permanecer creada si se abandona
+el asistente; no quedan tropas ni predios vacíos por un registro incompleto.
+
+El operador distingue ganado no registrado (aumenta el total de la finca) de
+ganado ya declarado (traslado que conserva el total). Crear un predio de
+engorda permite seleccionar parte de una tropa general existente y nombrar la
+nueva tropa de engorda. En mixto esa separación es opcional. Los destinos no
+ofrecen el origen, predios archivados, tipos incompatibles ni cupos ocupados.
+
+`POST /predios` recibe los datos del predio, `request_id` y `ganado`:
+
+```json
+{
+  "nombre": "Norte", "municipio": "San Carlos", "superficie_ha": 10.5,
+  "uso": "rotacion", "max_tropas": 1,
+  "request_id": "0123456789abcdef0123456789abcdef",
+  "ganado": { "cantidad": 80, "nueva_tropa": { "nombre": "Novillos", "tipo": "general" } }
+}
+```
+
+`ganado` indica exactamente una `nueva_tropa` o una `tropa_id` existente.
+Para ganado registrado añade `origen_predio_id` y `origen_tropa_id`; se aplica
+la misma validación transaccional de los movimientos. Sin origen, una tropa
+nueva declara existencia `inicial`; una tropa general existente recibe una
+`compra`. Compras y nacimientos directos en engorda siguen prohibidos.
+
+`POST /tropas` recibe nombre, tipo, `request_id` y `ganado` con `predio_id` y
+`cantidad`. Puede añadir ambos identificadores de origen para separar animales
+de una tropa existente. PUT conserva la edición de identidad; no permite editar
+directamente el saldo. El formulario alternativo de edición de predios no
+ofrece creación sin ganado.
+
+Los comprobantes de idempotencia se almacenan en
+`Usuarios/{uid}/Fincas/general/Registros/{request_id}` en la misma transacción.
+Un fallo no escribe parcialmente; un reintento devuelve el alta original sin
+reponer ganado vendido después ni repetir un descuento. Las referencias siguen
+limitadas al usuario autenticado y se validan cupos y sesiones activas dentro
+de la transacción. No se cambian las reglas de acceso directo de Firestore.
+
+Los registros heredados con saldo cero se conservan. Ventas, bajas, correcciones
+negativas y traslados completos pueden dejar un saldo cero legítimo y liberar
+un cupo. Esa situación no se confunde con aceptar una nueva alta vacía. Un
+conteo automático puede detectar cero y conserva ese resultado real.
+
+Desplegar backend y APK juntos: las altas antiguas que enviaban solo metadatos
+se rechazan. No se necesitan migraciones ni borrar documentos existentes.
+
+Comprobación manual antes de la demostración, con backend de pruebas:
+
+1. Rechazar superficie 0 y cantidad inicial 0 sin crear el predio ni la tropa.
+2. Registrar Norte, rotación y un cupo, con 80 bovinos generales.
+3. Registrar Sur, engorda, seleccionando 30 de esos animales como nueva tropa.
+   Deben quedar 50 en Norte, 30 en Sur y 80 en la finca.
+4. Reintentar una confirmación perdida: no cambia ninguno de esos saldos.
+5. Comprobar que engorda no ofrece compras ni nacimientos y que no acepta
+   tropa general ni un segundo identificador con un solo cupo.
+6. Vender los 30 de Sur: queda vacío con historial, sin eliminar el registro.
+   Conteo debe rechazar el inicio allí hasta que vuelva a recibir ganado.
+
+La regresión local de esta revisión comprende 170 pruebas Flutter, 47 del
+servicio de inventario y 23 de integración con emuladores, además del resto
+de las suites del backend. No sustituye la prueba de APK, BLE e inferencia en
+el teléfono y los equipos de la demostración.
 
 El SDK actual necesita fijar `image 4.5.4`: `image 4.11.0` intenta invocar
 `archive.decodeLazy`, inexistente en la versión compatible resuelta. Esta
