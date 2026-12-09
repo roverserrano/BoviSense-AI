@@ -422,3 +422,23 @@ el teléfono y los equipos de la demostración.
 El SDK actual necesita fijar `image 4.5.4`: `image 4.11.0` intenta invocar
 `archive.decodeLazy`, inexistente en la versión compatible resuelta. Esta
 decisión está registrada en pubspec.yaml y pubspec.lock.
+
+## Registro y coherencia entre ramas — 2026-12-09
+
+Se reprodujo por inspección el mensaje «Identificador de solicitud invalido»:
+el formulario anterior de `dev` enviaba solo metadatos al terminar Detalles,
+mientras el contrato de altas de `main` exige `request_id` y `ganado` al
+finalizar. Las correcciones de registro de `7ec3128` se incorporaron al árbol
+de trabajo de `dev`, sin cambiar de rama ni realizar operaciones de merge.
+
+La prueba `frontend/test/farm_registration_contract_test.dart` utiliza el
+repositorio y el cliente HTTP reales con transporte simulado. Comprueba que
+Detalles no envíe POST, que el último paso incluya el contrato completo,
+que una confirmación perdida conserve el identificador y que un rechazo
+explícito permita corregir la solicitud. Cubre el primer ingreso y el alta de
+otro predio. No accede al backend desplegado ni a Firebase productivo.
+
+Para probar en el teléfono hay que instalar el APK compilado desde la rama
+actualizada. El backend debe usar el mismo contrato de alta conjunta; no se
+debe quitar la validación del identificador ni generar uno nuevo en cada
+reintento para hacer desaparecer el error.
