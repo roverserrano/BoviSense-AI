@@ -21,6 +21,16 @@ paso inicial. Los complementarios incluyen departamento, comunidad y
 observaciones. No se registran coordenadas, referencia de ubicación ni fotos.
 La exportación de comprobantes PDF continúa disponible.
 
+El registro de predios y tropas exige una cantidad entera entre 1 y 1.000.000
+y un predio compatible. La superficie debe ser mayor que cero. Se puede
+declarar ganado que todavía no está registrado o trasladar ganado existente,
+incluida la selección parcial de general a engorda. El alta y su movimiento
+se guardan juntos al finalizar; los reintentos usan el mismo `request_id`.
+Los saldos pueden quedar en cero tras una salida real, conservando su historial.
+
+Este contrato requiere actualizar backend y aplicación conjuntamente; un cliente
+anterior que intente crear solo el nombre de la tropa recibirá una validación.
+
 ## Ejecución local (teléfono por USB)
 
 ```bash

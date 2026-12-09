@@ -247,10 +247,7 @@ function createFarmService(db) {
     }
 
     async function createPlot(uid, input) {
-        const data = plotPayload(input);
-        const ref = collection(uid, 'Predios').doc();
-        await ref.create(data);
-        return { id: ref.id, ...data };
+        return (await registerWithStock(uid, input, 'predio')).predio;
     }
 
     async function getPlot(uid, id) {
@@ -303,10 +300,71 @@ function createFarmService(db) {
     }
 
     async function createHerd(uid, input) {
-        const data = herdPayload(input);
-        const ref = collection(uid, 'Tropas').doc();
-        await ref.create(data);
-        return { id: ref.id, ...data };
+        return (await registerWithStock(uid, input, 'tropa')).tropa;
+    }
+
+    // El alta, su primera existencia y el movimiento se confirman juntos.
+    // El request_id identifica tambien los documentos nuevos: un reintento no
+    // crea otro predio/tropa ni vuelve a sumar o trasladar animales.
+    async function registerWithStock(uid, input, kind) {
+        const allowed = kind === 'predio' ? PLOT_FIELDS : new Set(['nombre', 'tipo']);
+        const body = fields(input, new Set([...allowed, 'request_id', 'ganado']));
+        const requestId = hexId(body.request_id);
+        const metadata = Object.fromEntries(Object.entries(body).filter(([key]) => allowed.has(key)));
+        const data = kind === 'predio' ? plotPayload(metadata) : herdPayload(metadata);
+        const stock = fields(body.ganado, new Set(['cantidad', 'predio_id', 'tropa_id', 'nueva_tropa', 'origen_predio_id', 'origen_tropa_id']));
+        if (typeof stock.cantidad !== 'number') throw new HttpError(400, 'Cantidad debe ser un entero.');
+        const amount = integer(stock.cantidad, 'Cantidad inicial', 1, MAX_QUANTITY);
+        const plot = kind === 'predio' ? { id: requestId, data } : null;
+        const plotId = plot ? plot.id : documentId(stock.predio_id);
+        if (plot && stock.predio_id != null) throw new HttpError(400, 'El predio se asigna al crear el registro.');
+        let herd = kind === 'tropa' ? { id: requestId, data } : null;
+        if (kind === 'tropa' && (stock.nueva_tropa != null || stock.tropa_id != null)) {
+            throw new HttpError(400, 'La tropa se asigna al crear el registro.');
+        }
+        if (kind === 'predio') {
+            if ((stock.tropa_id != null) === (stock.nueva_tropa != null)) {
+                throw new HttpError(400, 'Selecciona una tropa existente o registra una nueva.');
+            }
+            if (stock.nueva_tropa != null) herd = { id: requestId, data: herdPayload(stock.nueva_tropa) };
+        }
+        const herdId = herd ? herd.id : documentId(stock.tropa_id);
+        const transfer = stock.origen_predio_id != null || stock.origen_tropa_id != null;
+        const movement = movementPayload({
+            request_id: requestId,
+            tipo: transfer ? 'traslado' : herd ? 'inicial' : 'compra',
+            predio_id: transfer ? documentId(stock.origen_predio_id) : plotId,
+            tropa_id: transfer ? documentId(stock.origen_tropa_id) : herdId,
+            ...(transfer ? { destino_id: plotId, tropa_destino_id: herdId } : {}),
+            cantidad: amount,
+            motivo: transfer ? 'Asignacion por traslado al registrar' : 'Ganado inicial declarado al registrar',
+        });
+        const hash = createHash('sha256').update(JSON.stringify({ kind, data, plotId, herd, herdId, movement })).digest('hex');
+        const receipt = collection(uid, 'Registros').doc(requestId);
+        return db.runTransaction(async tx => {
+            const previous = await tx.get(receipt);
+            if (previous.exists) {
+                if (previous.data().payload_hash !== hash) throw new HttpError(409, 'Solicitud ya utilizada con otros datos.');
+                return previous.data().resultado;
+            }
+            for (const [name, entity] of [['Predios', plot], ['Tropas', herd]]) {
+                if (entity && (await tx.get(collection(uid, name).doc(entity.id))).exists) {
+                    throw new HttpError(409, 'El identificador del registro ya existe.');
+                }
+            }
+            const result = await applyMovement(tx, uid, movement, { plot, herd });
+            const response = { movimiento_id: result.id };
+            if (plot) {
+                tx.create(collection(uid, 'Predios').doc(plot.id), { ...plot.data, existencias_actualizadas: new Date() });
+                response.predio = publicPlot(plot.data, plot.id);
+            }
+            if (herd) {
+                tx.create(collection(uid, 'Tropas').doc(herd.id), herd.data);
+                response.tropa = { ...herd.data, id: herd.id };
+            }
+            tx.create(receipt, { payload_hash: hash, resultado: response });
+            return response;
+        });
     }
 
     async function updateHerd(uid, id, input) {
@@ -361,7 +419,7 @@ function createFarmService(db) {
             }
         }
         const matches = data => (!predioId || data.predio_id === predioId || data.destino_id === predioId)
-            && (!tropaId || data.tropa_id === tropaId);
+            && (!tropaId || data.tropa_id === tropaId || data.tropa_destino_id === tropaId);
         const batchSize = 50;
         const found = [];
         while (found.length < limit + 1) {
@@ -390,130 +448,128 @@ function createFarmService(db) {
 
     async function createMovement(uid, input) {
         const payload = movementPayload(input);
-        const hash = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
-        const movementRef = collection(uid, 'Movimientos').doc(payload.request_id);
-        return db.runTransaction(async tx => {
-            const prior = await tx.get(movementRef);
-            if (prior.exists) {
-                if (prior.data().payload_hash !== hash) throw new HttpError(409, 'Solicitud ya utilizada con otros datos.');
-                return publicMovement(prior);
-            }
-
-            const sourceHerd = required(
-                await tx.get(collection(uid, 'Tropas').doc(payload.tropa_id)), 'Tropa',
-            );
-            const sourceType = herdType(sourceHerd);
-            if (sourceType === 'engorda' && ['compra', 'nacimiento'].includes(payload.tipo)) {
-                throw new HttpError(409,
-                    'Las tropas de engorda no admiten compras ni nacimientos. Registra el ingreso en una tropa general y traslada los animales seleccionados a engorda.');
-            }
-            const sourcePlot = activePlot(
-                await tx.get(collection(uid, 'Predios').doc(payload.predio_id)),
-            );
-            // Las salidas y correcciones negativas se permiten aunque una
-            // existencia heredada no coincida con el uso actual: el ganadero
-            // debe poder retirar o mover ese ganado. Las entradas sí exigen
-            // compatibilidad.
-            const sourceIncoming = ['inicial', 'compra', 'nacimiento'].includes(payload.tipo)
-                || (payload.tipo === 'correccion' && payload.cantidad > 0);
-            if (sourceIncoming) {
-                assertAcceptsHerd(sourcePlot.uso ?? 'mixto', sourceType, sourcePlot.nombre);
-                await assertIncomingCapacity(tx, uid, payload.predio_id, sourcePlot, payload.tropa_id);
-            }
-
-            const destTropaId = payload.tropa_destino_id ?? payload.tropa_id;
-            let destType = sourceType;
-            if (payload.destino_id) {
-                const destinationPlot = activePlot(
-                    await tx.get(collection(uid, 'Predios').doc(payload.destino_id)),
-                );
-                if (destTropaId !== payload.tropa_id) {
-                    const destinationHerd = required(
-                        await tx.get(collection(uid, 'Tropas').doc(destTropaId)), 'Tropa de destino',
-                    );
-                    destType = herdType(destinationHerd);
-                }
-                if (sourceType === 'engorda' && destType === 'general') {
-                    throw new HttpError(409,
-                        'No se permite trasladar ganado de engorda a una tropa general. Usa una tropa de engorda como destino.');
-                }
-                assertAcceptsHerd(destinationPlot.uso ?? 'mixto', destType,
-                    destinationPlot.nombre, ' Revisa el tipo de tropa de destino.');
-                await assertIncomingCapacity(tx, uid, payload.destino_id, destinationPlot, destTropaId);
-            }
-
-            const sourceRef = collection(uid, 'Existencias')
-                .doc(balanceId(payload.predio_id, payload.tropa_id));
-            const sourceSnapshot = await tx.get(sourceRef);
-            const sourceCurrent = quantity(sourceSnapshot, payload.predio_id, payload.tropa_id);
-            // Seleccionar animales generales para engorda conserva el resto
-            // de la tropa en el origen, incluso cuando ese predio tiene un cupo.
-            const selectionForFattening = sourceType === 'general' && destType === 'engorda';
-            if (payload.tipo === 'traslado' && !selectionForFattening
-                && plotCapacity(sourcePlot) === 1 && payload.cantidad !== sourceCurrent) {
-                throw new HttpError(409, 'Este predio admite una tropa y exige traslado completo de su existencia local. Registra primero la venta o baja si corresponde.');
-            }
-            if (payload.tipo === 'inicial' && sourceSnapshot.exists) {
-                throw new HttpError(409, 'La existencia ya fue inicializada.');
-            }
-            const outgoing = ['traslado', 'venta', 'baja'].includes(payload.tipo);
-            const sourceNext = sourceCurrent + (outgoing ? -payload.cantidad : payload.cantidad);
-            if (!Number.isSafeInteger(sourceNext) || sourceNext < 0 || sourceNext > MAX_QUANTITY) {
-                throw new HttpError(409, 'El movimiento deja una existencia fuera de los limites permitidos.');
-            }
-
-            let destination = null;
-            if (payload.destino_id) {
-                const destinationRef = collection(uid, 'Existencias')
-                    .doc(balanceId(payload.destino_id, destTropaId));
-                const destinationSnapshot = await tx.get(destinationRef);
-                const destinationCurrent = quantity(
-                    destinationSnapshot, payload.destino_id, destTropaId,
-                );
-                const destinationNext = destinationCurrent + payload.cantidad;
-                if (!Number.isSafeInteger(destinationNext) || destinationNext < 0 || destinationNext > MAX_QUANTITY) {
-                    throw new HttpError(409, 'El movimiento deja una existencia fuera de los limites permitidos.');
-                }
-                destination = {
-                    ref: destinationRef,
-                    data: {
-                        predio_id: payload.destino_id,
-                        tropa_id: destTropaId,
-                        cantidad: destinationNext,
-                    },
-                };
-            }
-
-            await ensureNoActiveCount(tx, uid, [payload.predio_id], payload.tropa_id);
-            if (payload.destino_id) {
-                await ensureNoActiveCount(tx, uid, [payload.destino_id], destTropaId);
-            }
-
-            // Todas las lecturas (incluidos lease y sesion) terminan antes de escribir.
-            const data = {
-                ...payload,
-                tropa_origen_tipo: sourceType,
-                tropa_destino_tipo: payload.destino_id ? destType : null,
-                usuario_uid: uid,
-                payload_hash: hash,
-                fecha: new Date(),
-            };
-            tx.set(sourceRef, {
-                predio_id: payload.predio_id,
-                tropa_id: payload.tropa_id,
-                cantidad: sourceNext,
-            });
-            if (destination) tx.set(destination.ref, destination.data);
-            // Todos los movimientos escriben el mismo documento de predio:
-            // dos ingresos a saldos distintos compiten por este control y
-            // revalidan los cupos tras el reintento de Firestore.
-            tx.update(collection(uid, 'Predios').doc(payload.predio_id), { existencias_actualizadas: new Date() });
-            if (payload.destino_id) tx.update(collection(uid, 'Predios').doc(payload.destino_id), { existencias_actualizadas: new Date() });
-            tx.create(movementRef, data);
-            return publicMovement({ id: movementRef.id, data: () => data });
-        });
+        return db.runTransaction(tx => applyMovement(tx, uid, payload));
     }
 
+    async function applyMovement(tx, uid, payload, created = {}) {
+        const hash = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+        const movementRef = collection(uid, 'Movimientos').doc(payload.request_id);
+        const prior = await tx.get(movementRef);
+        if (prior.exists) {
+            if (created.plot || created.herd) throw new HttpError(409, 'Solicitud ya utilizada en un movimiento.');
+            if (prior.data().payload_hash !== hash) throw new HttpError(409, 'Solicitud ya utilizada con otros datos.');
+            return publicMovement(prior);
+        }
+
+        const sourceHerd = created.herd?.id === payload.tropa_id ? created.herd.data : required(
+            await tx.get(collection(uid, 'Tropas').doc(payload.tropa_id)), 'Tropa');
+        const sourceType = herdType(sourceHerd);
+        if (sourceType === 'engorda' && ['compra', 'nacimiento'].includes(payload.tipo)) {
+            throw new HttpError(409,
+                'Las tropas de engorda no admiten compras ni nacimientos. Registra el ingreso en una tropa general y traslada los animales seleccionados a engorda.');
+        }
+        const sourcePlot = created.plot?.id === payload.predio_id ? created.plot.data : activePlot(
+            await tx.get(collection(uid, 'Predios').doc(payload.predio_id)));
+        // Las salidas y correcciones negativas se permiten aunque una
+        // existencia heredada no coincida con el uso actual: el ganadero
+        // debe poder retirar o mover ese ganado. Las entradas sí exigen
+        // compatibilidad.
+        const sourceIncoming = ['inicial', 'compra', 'nacimiento'].includes(payload.tipo)
+            || (payload.tipo === 'correccion' && payload.cantidad > 0);
+        if (sourceIncoming) {
+            assertAcceptsHerd(sourcePlot.uso ?? 'mixto', sourceType, sourcePlot.nombre);
+            await assertIncomingCapacity(tx, uid, payload.predio_id, sourcePlot, payload.tropa_id);
+        }
+
+        const destTropaId = payload.tropa_destino_id ?? payload.tropa_id;
+        let destType = sourceType;
+        if (payload.destino_id) {
+            const destinationPlot = created.plot?.id === payload.destino_id ? created.plot.data : activePlot(
+                await tx.get(collection(uid, 'Predios').doc(payload.destino_id)));
+            if (destTropaId !== payload.tropa_id) {
+                const destinationHerd = created.herd?.id === destTropaId ? created.herd.data : required(
+                    await tx.get(collection(uid, 'Tropas').doc(destTropaId)), 'Tropa de destino');
+                destType = herdType(destinationHerd);
+            }
+            if (sourceType === 'engorda' && destType === 'general') {
+                throw new HttpError(409,
+                    'No se permite trasladar ganado de engorda a una tropa general. Usa una tropa de engorda como destino.');
+            }
+            assertAcceptsHerd(destinationPlot.uso ?? 'mixto', destType,
+                destinationPlot.nombre, ' Revisa el tipo de tropa de destino.');
+            await assertIncomingCapacity(tx, uid, payload.destino_id, destinationPlot, destTropaId);
+        }
+
+        const sourceRef = collection(uid, 'Existencias')
+            .doc(balanceId(payload.predio_id, payload.tropa_id));
+        const sourceSnapshot = await tx.get(sourceRef);
+        const sourceCurrent = quantity(sourceSnapshot, payload.predio_id, payload.tropa_id);
+        // Seleccionar animales generales para engorda conserva el resto
+        // de la tropa en el origen, incluso cuando ese predio tiene un cupo.
+        const selectionForFattening = sourceType === 'general' && destType === 'engorda';
+        if (payload.tipo === 'traslado' && !selectionForFattening
+            && plotCapacity(sourcePlot) === 1 && payload.cantidad !== sourceCurrent) {
+            throw new HttpError(409, 'Este predio admite una tropa y exige traslado completo de su existencia local. Registra primero la venta o baja si corresponde.');
+        }
+        if (payload.tipo === 'inicial' && sourceSnapshot.exists) {
+            throw new HttpError(409, 'La existencia ya fue inicializada.');
+        }
+        const outgoing = ['traslado', 'venta', 'baja'].includes(payload.tipo);
+        const sourceNext = sourceCurrent + (outgoing ? -payload.cantidad : payload.cantidad);
+        if (!Number.isSafeInteger(sourceNext) || sourceNext < 0 || sourceNext > MAX_QUANTITY) {
+            throw new HttpError(409, 'El movimiento deja una existencia fuera de los limites permitidos.');
+        }
+
+        let destination = null;
+        if (payload.destino_id) {
+            const destinationRef = collection(uid, 'Existencias')
+                .doc(balanceId(payload.destino_id, destTropaId));
+            const destinationSnapshot = await tx.get(destinationRef);
+            const destinationCurrent = quantity(
+                destinationSnapshot, payload.destino_id, destTropaId,
+            );
+            const destinationNext = destinationCurrent + payload.cantidad;
+            if (!Number.isSafeInteger(destinationNext) || destinationNext < 0 || destinationNext > MAX_QUANTITY) {
+                throw new HttpError(409, 'El movimiento deja una existencia fuera de los limites permitidos.');
+            }
+            destination = {
+                ref: destinationRef,
+                data: {
+                    predio_id: payload.destino_id,
+                    tropa_id: destTropaId,
+                    cantidad: destinationNext,
+                },
+            };
+        }
+
+        await ensureNoActiveCount(tx, uid, [payload.predio_id], payload.tropa_id);
+        if (payload.destino_id) {
+            await ensureNoActiveCount(tx, uid, [payload.destino_id], destTropaId);
+        }
+
+        // Todas las lecturas (incluidos lease y sesion) terminan antes de escribir.
+        const data = {
+            ...payload,
+            tropa_origen_tipo: sourceType,
+            tropa_destino_tipo: payload.destino_id ? destType : null,
+            usuario_uid: uid,
+            payload_hash: hash,
+            fecha: new Date(),
+        };
+        tx.set(sourceRef, {
+            predio_id: payload.predio_id,
+            tropa_id: payload.tropa_id,
+            cantidad: sourceNext,
+        });
+        if (destination) tx.set(destination.ref, destination.data);
+        // Todos los movimientos escriben el mismo documento de predio:
+        // dos ingresos a saldos distintos compiten por este control y
+        // revalidan los cupos tras el reintento de Firestore.
+        if (created.plot?.id !== payload.predio_id) tx.update(collection(uid, 'Predios').doc(payload.predio_id), { existencias_actualizadas: new Date() });
+        if (payload.destino_id && created.plot?.id !== payload.destino_id) tx.update(collection(uid, 'Predios').doc(payload.destino_id), { existencias_actualizadas: new Date() });
+        tx.create(movementRef, data);
+        return publicMovement({ id: movementRef.id, data: () => data });
+    }
     return {
         getFarm, updateFarm,
         listPlots: uid => list(uid, 'Predios'), getPlot, createPlot, updatePlot, archivePlot,

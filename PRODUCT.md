@@ -39,6 +39,13 @@ municipio, departamento, comunidad y observaciones; no registra coordenadas,
 referencia de ubicación ni fotografías. Los comprobantes PDF son informativos,
 sin carácter oficial.
 
+Las nuevas altas de predios y tropas requieren ganado inicial entero positivo
+y una asignación compatible; predios también requieren superficie positiva.
+Registrar ganado ya declarado se hace por traslado, conservando el total.
+La primera asignación, el alta y su movimiento se guardan en una transacción.
+Una venta, baja o traslado completo posterior puede dejar saldo cero; se
+conservan el registro y su historial.
+
 ## Brand Commitments
 
 Preservar DESIGN.md y los componentes Material 3 actuales. Verde y superficies

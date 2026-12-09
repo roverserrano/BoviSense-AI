@@ -26,8 +26,8 @@ String _usoLabel(String uso) => switch (uso) {
 };
 
 /// Registro guiado de finca, predio, datos complementarios, ganado inicial o
-/// movimiento de ingreso/traslado. Cada paso se guarda contra el
-/// backend antes de avanzar; un fallo no borra lo ya registrado.
+/// movimiento de ingreso/traslado. El predio y su ganado se confirman juntos
+/// al finalizar; un reintento conserva el mismo identificador de solicitud.
 class FarmSetupFlow extends StatefulWidget {
   const FarmSetupFlow({
     super.key,
@@ -68,12 +68,10 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
   String? _incomingTropaId;
   String? _transferTropaId;
   String? _originPredioId;
-  String _herdChoice = 'skip';
-  String? _predioId;
-  String? _newHerdId;
-  Map<String, dynamic>? _pendingMovement;
+  String _herdChoice = 'initial';
+  bool _separateForFattening = false;
+  Map<String, dynamic>? _pendingRegistration;
   bool _saving = false;
-  bool _herdCommitted = false;
   String? _error;
   late int _step;
 
@@ -99,12 +97,12 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
     tropa,
   ) {
     final id = _id(tropa);
-    return _newPlotAccepts(_tipoDeTropa(tropa)) &&
+    return (_newPlotAccepts(_tipoDeTropa(tropa)) ||
+            (_tipoDeTropa(tropa) == 'general' && _uso == 'engorda')) &&
         widget.existencias.any(
           (row) =>
               row['tropa_id'].toString() == id &&
               (row['cantidad'] as num? ?? 0) > 0 &&
-              row['predio_id'].toString() != _predioId &&
               _activePredios.any((p) => _id(p) == row['predio_id'].toString()),
         );
   }).toList();
@@ -122,7 +120,9 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
 
   bool get _fullOrigin {
     final origin = widget.predios.where((p) => p['id'] == _originPredioId);
-    return origin.isNotEmpty && predioMaxTropas(origin.first) == 1;
+    return origin.isNotEmpty &&
+        predioMaxTropas(origin.first) == 1 &&
+        !_transferToEngorda;
   }
 
   @override
@@ -164,7 +164,7 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
     }
     if (name == 'Detalles') {
       if (!_form.currentState!.validate()) return;
-      return _savePlot();
+      return _prepareStock();
     }
     if (name == 'Ganado') return _saveHerd();
     return _finish();
@@ -178,166 +178,101 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
     });
   }
 
-  Future<void> _savePlot() async {
-    final area = double.parse(_superficie.text.replaceAll(',', '.'));
-    String pick(TextEditingController controller) =>
-        controller.text.trim().isEmpty ? '' : controller.text.trim();
-    final body = <String, dynamic>{
-      'nombre': _plotName.text.trim(),
-      'municipio': _municipio.text.trim(),
-      'superficie_ha': area,
-      'uso': _uso,
-      'max_tropas': _maxTropas,
-      'departamento': pick(_departamento),
-      'comunidad': pick(_comunidad),
-      'observaciones': pick(_observaciones),
-    };
-    await _run(() async {
-      final response = _predioId == null
-          ? await widget.repo.farmPost('/predios', body)
-          : await widget.repo.farmPut('/predios/$_predioId', body);
-      final predio = Map<String, dynamic>.from(response['predio'] as Map);
-      _predioId = _id(predio);
-      if (_newHerdId == null) {
-        _herdType = _uso == 'engorda' ? 'engorda' : 'general';
-      }
-      final compatible = widget.tropas.where(
-        (tropa) => _newPlotAccepts(_tipoDeTropa(tropa)),
-      );
-      if (!compatible.any((tropa) => _id(tropa) == _incomingTropaId)) {
-        _incomingTropaId = null;
-      }
-      if (!_transferTropas.any((tropa) => _id(tropa) == _transferTropaId)) {
-        _transferTropaId = null;
-        _originPredioId = null;
-      }
-      if (mounted) setState(() => _step++);
-    });
+  bool get _transferToEngorda {
+    final source = widget.tropas.where(
+      (tropa) => _id(tropa) == _transferTropaId,
+    );
+    return source.isNotEmpty &&
+        _tipoDeTropa(source.first) == 'general' &&
+        (_uso == 'engorda' || (_uso == 'mixto' && _separateForFattening));
+  }
+
+  Future<void> _prepareStock() async {
+    _herdType = _uso == 'engorda' ? 'engorda' : 'general';
+    if (!widget.tropas.any(
+      (tropa) =>
+          _id(tropa) == _incomingTropaId &&
+          _newPlotAccepts(_tipoDeTropa(tropa)) &&
+          _tipoDeTropa(tropa) == 'general',
+    )) {
+      _incomingTropaId = null;
+    }
+    if (!_transferTropas.any((tropa) => _id(tropa) == _transferTropaId)) {
+      _transferTropaId = null;
+      _originPredioId = null;
+    }
+    setState(() => _step++);
   }
 
   Future<void> _saveHerd() async {
-    if (_herdCommitted || _herdChoice == 'skip') {
-      if (mounted) _finish();
+    if (_pendingRegistration == null &&
+        !(_form.currentState?.validate() ?? false)) {
       return;
     }
-    if (_pendingMovement != null) {
-      return _run(() async {
-        await _postMovement(Map.of(_pendingMovement!));
-        _herdCommitted = true;
-        if (mounted) _finish();
-      });
-    }
-    if (!(_form.currentState?.validate() ?? false)) return;
-    if (_predioId == null) {
-      setState(() => _error = 'Guarda el predio antes de registrar ganado.');
-      return;
-    }
-    if (_herdChoice == 'transfer') {
-      return _run(() async {
-        await _transferHerd();
-        if (mounted) _finish();
-      });
-    }
-    return _run(() async {
-      await _incomingHerd();
+    await _run(() async {
+      if (_pendingRegistration == null) {
+        final quantity = int.tryParse(_quantity.text.trim(), radix: 10);
+        if (quantity == null || quantity <= 0 || quantity > 1000000) {
+          throw Exception('Ingresa una cantidad entera entre 1 y 1000000.');
+        }
+        final stock = <String, dynamic>{'cantidad': quantity};
+        if (_herdChoice == 'transfer') {
+          if (_transferTropaId == null || _originPredioId == null) {
+            throw Exception('Selecciona la tropa y el predio de origen.');
+          }
+          if (quantity > _availableAtOrigin ||
+              (_fullOrigin && quantity != _availableAtOrigin)) {
+            throw Exception(
+              'Revisa la cantidad disponible y la regla de traslado del origen.',
+            );
+          }
+          stock.addAll({
+            'origen_predio_id': _originPredioId,
+            'origen_tropa_id': _transferTropaId,
+            if (_transferToEngorda)
+              'nueva_tropa': {
+                'nombre': _newHerdName.text.trim(),
+                'tipo': 'engorda',
+              }
+            else
+              'tropa_id': _transferTropaId,
+          });
+        } else if (_herdChoice == 'incoming' && _incomingTropaId != null) {
+          stock['tropa_id'] = _incomingTropaId;
+        } else {
+          stock['nueva_tropa'] = {
+            'nombre': _newHerdName.text.trim(),
+            'tipo': _herdType,
+          };
+        }
+        _pendingRegistration = {
+          'request_id': newRequestId(),
+          'nombre': _plotName.text.trim(),
+          'municipio': _municipio.text.trim(),
+          'superficie_ha': double.parse(_superficie.text.replaceAll(',', '.')),
+          'uso': _uso,
+          'max_tropas': _maxTropas,
+          'departamento': _departamento.text.trim(),
+          'comunidad': _comunidad.text.trim(),
+          'observaciones': _observaciones.text.trim(),
+          'ganado': stock,
+        };
+      }
+      try {
+        await widget.repo.farmPost('/predios', Map.of(_pendingRegistration!));
+      } on ApiException catch (error) {
+        if ([400, 401, 403, 404, 409, 422].contains(error.statusCode)) {
+          _pendingRegistration = null;
+        }
+        rethrow;
+      }
       if (mounted) _finish();
     });
-  }
-
-  Future<void> _incomingHerd() async {
-    final quantity = int.tryParse(_quantity.text.trim(), radix: 10);
-    if (quantity == null || quantity <= 0) {
-      throw Exception('Ingresa una cantidad entera mayor que cero.');
-    }
-    var tropaId = _incomingTropaId;
-    if (tropaId != null &&
-        !widget.tropas.any(
-          (tropa) =>
-              _id(tropa) == tropaId &&
-              _newPlotAccepts(_tipoDeTropa(tropa)) &&
-              _tipoDeTropa(tropa) == 'general',
-        )) {
-      tropaId = null;
-    }
-    var type = 'compra';
-    if (tropaId == null) {
-      if (!_newPlotAccepts(_herdType)) {
-        throw Exception(
-          'El tipo de la tropa creada no es compatible con este predio. Revisa el uso del predio o registra el ganado después.',
-        );
-      }
-      final name = _newHerdName.text.trim();
-      if (name.isEmpty) {
-        throw Exception('Escribe el nombre de la nueva tropa.');
-      }
-      if (_newHerdId == null) {
-        final created = await widget.repo.farmPost('/tropas', {
-          'nombre': name,
-          'tipo': _herdType,
-        });
-        _newHerdId = _id(Map<String, dynamic>.from(created['tropa'] as Map));
-      }
-      tropaId = _newHerdId!;
-      type = 'inicial';
-    }
-    await _postMovement({
-      'request_id': newRequestId(),
-      'tipo': type,
-      'predio_id': _predioId,
-      'tropa_id': tropaId,
-      'cantidad': quantity,
-      'motivo': _herdChoice == 'initial'
-          ? 'Existencia inicial confirmada'
-          : 'Ingreso de ganado a la finca',
-    });
-    _herdCommitted = true;
-  }
-
-  Future<void> _transferHerd() async {
-    final quantity = int.tryParse(_quantity.text.trim(), radix: 10);
-    if (_transferTropaId == null || _originPredioId == null) {
-      throw Exception('Selecciona la tropa y el predio de origen.');
-    }
-    if (quantity == null || quantity <= 0) {
-      throw Exception('Ingresa una cantidad entera mayor que cero.');
-    }
-    if (quantity > _availableAtOrigin) {
-      throw Exception(
-        'Solo hay $_availableAtOrigin cabezas disponibles en el origen.',
-      );
-    }
-    if (_originPredioId == _predioId) {
-      throw Exception(
-        'El predio de origen debe ser distinto del nuevo predio.',
-      );
-    }
-    await _postMovement({
-      'request_id': newRequestId(),
-      'tipo': 'traslado',
-      'predio_id': _originPredioId,
-      'destino_id': _predioId,
-      'tropa_id': _transferTropaId,
-      'cantidad': quantity,
-      'motivo': 'Traslado a predio nuevo',
-    });
-    _herdCommitted = true;
-  }
-
-  Future<void> _postMovement(Map<String, dynamic> body) async {
-    _pendingMovement ??= Map<String, dynamic>.from(body);
-    try {
-      await widget.repo.farmPost('/movimientos', Map.of(_pendingMovement!));
-    } on ApiException catch (error) {
-      if ([400, 401, 403, 404, 409, 422].contains(error.statusCode)) {
-        _pendingMovement = null;
-      }
-      rethrow;
-    }
-    _pendingMovement = null;
   }
 
   Future<void> _run(Future<void> Function() action) async {
     if (_saving) return;
+    FocusManager.instance.primaryFocus?.unfocus();
     setState(() {
       _saving = true;
       _error = null;
@@ -358,14 +293,10 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
     final stepName = _stepName(_step);
     final progress = (_step + 1) / _steps.length;
     return PopScope(
-      canPop: !_saving,
+      canPop: !_saving && _pendingRegistration == null,
       child: Scaffold(
         appBar: AppTopBar(
-          titleText: widget.hasFarm
-              ? 'Agregar predio'
-              : _predioId == null
-              ? 'Registrar mi finca'
-              : 'Configurar mi finca',
+          titleText: widget.hasFarm ? 'Agregar predio' : 'Registrar mi finca',
         ),
         body: SafeArea(
           child: Column(
@@ -407,23 +338,23 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
                         stepName == 'Finca'
                             ? 'Una finca puede tener varios predios. Empezaremos por su nombre.'
                             : stepName == 'Predio'
-                            ? 'Registra el lugar donde trabajarás. Puedes crear el predio vacío.'
+                            ? 'Registra el lugar donde trabajarás y su superficie mayor que cero.'
                             : stepName == 'Detalles'
                             ? 'Todo es opcional. Añade datos de la zona y observaciones del predio.'
                             : 'Declara cuántos animales están presentes o traslada ganado ya registrado.',
                         style: const TextStyle(color: AppColors.muted),
                       ),
                       const SizedBox(height: 24),
-                      if (_pendingMovement != null) ...[
+                      if (_pendingRegistration != null) ...[
                         const StatusBanner(
-                          title: 'Movimiento pendiente de confirmación',
+                          title: 'Registro pendiente de confirmación',
                           description:
                               'Reintenta con los mismos datos para evitar duplicados.',
                         ),
                         const SizedBox(height: 16),
                       ],
                       AbsorbPointer(
-                        absorbing: _saving || _pendingMovement != null,
+                        absorbing: _saving || _pendingRegistration != null,
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: _fields(stepName),
@@ -447,7 +378,7 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
                   children: [
                     if (_step > 0)
                       TextButton(
-                        onPressed: _saving || _pendingMovement != null
+                        onPressed: _saving || _pendingRegistration != null
                             ? null
                             : () => setState(() => _step--),
                         style: TextButton.styleFrom(
@@ -606,51 +537,25 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
     _ => const [],
   };
 
-  List<Widget> _herdFields() {
-    final hasOtherPredios = _activePredios.isNotEmpty;
-    return [
-      if (_herdCommitted)
-        const StatusBanner(
-          title: 'Ganado registrado',
-          description:
-              'El movimiento ya quedó confirmado. Puedes finalizar el registro.',
-          tone: StatusBannerTone.success,
-        )
-      else ...[
-        if (hasOtherPredios) ...[
-          _choiceTile(
-            value: 'incoming',
-            title: 'Registrar ganado que ingresa a la finca',
-            subtitle:
-                'Declara existencias iniciales de una nueva tropa o registra una compra para una tropa general existente.',
-          ),
-          _choiceTile(
-            value: 'transfer',
-            title: 'Trasladar ganado ya registrado',
-            subtitle:
-                'Mueve una tropa existente desde otro predio sin duplicar animales.',
-          ),
-        ] else
-          _choiceTile(
-            value: 'initial',
-            title: 'Registrar ganado inicial',
-            subtitle:
-                'Declara una tropa inicial ahora o créala vacía y registra ganado después.',
-          ),
-        if (_herdChoice != 'skip') ...[
-          const SizedBox(height: 8),
-          ..._herdChoice == 'transfer' ? _transferFields() : _incomingFields(),
-        ],
-        const SizedBox(height: 8),
-        _choiceTile(
-          value: 'skip',
-          title: 'Registrar ganado después',
-          subtitle:
-              'El predio quedará vacío. Podrás declarar existencias desde Mi finca.',
-        ),
-      ],
-    ];
-  }
+  List<Widget> _herdFields() => [
+    if (_activePredios.isNotEmpty) ...[
+      _choiceTile(
+        value: 'incoming',
+        title: 'Registrar ganado que ingresa a la finca',
+        subtitle:
+            'Solo ganado que todavía no está registrado. La cantidad aumentará el inventario.',
+      ),
+      _choiceTile(
+        value: 'transfer',
+        title: 'Trasladar ganado ya registrado',
+        subtitle:
+            'Descuenta del origen y asigna al nuevo predio sin duplicar animales.',
+      ),
+    ],
+    const Text('Asigna al menos un bovino para finalizar el registro.'),
+    const SizedBox(height: 12),
+    ..._herdChoice == 'transfer' ? _transferFields() : _incomingFields(),
+  ];
 
   Widget _choiceTile({
     required String value,
@@ -722,7 +627,7 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
                 child: Text(type == 'engorda' ? 'Engorda' : 'Tropa general'),
               ),
           ],
-          onChanged: _saving || _newHerdId != null
+          onChanged: _saving
               ? null
               : (value) =>
                     setState(() => _herdType = value ?? allowedTypes.first),
@@ -732,12 +637,11 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
           key: const Key('setup-herd-name'),
           controller: _newHerdName,
           enabled: !_saving,
-          readOnly: _newHerdId != null,
+          readOnly: _pendingRegistration != null,
           maxLength: 120,
           textCapitalization: TextCapitalization.sentences,
           decoration: const InputDecoration(labelText: 'Nombre de la tropa'),
           validator: (value) {
-            if (_herdChoice == 'skip') return null;
             if (_herdChoice == 'incoming' && _incomingTropaId != null) {
               return null;
             }
@@ -752,7 +656,7 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
         const Padding(
           padding: EdgeInsets.only(bottom: 12),
           child: Text(
-            'Declara únicamente las existencias iniciales de engorda. Para pasar animales ya registrados a engorda, deja este predio vacío y registra el traslado desde el predio de origen.',
+            'Declara únicamente las existencias iniciales de engorda. Para pasar animales ya registrados a engorda, selecciona Trasladar ganado ya registrado.',
           ),
         ),
       TextFormField(
@@ -762,7 +666,6 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
         keyboardType: TextInputType.number,
         decoration: const InputDecoration(labelText: 'Cantidad presente'),
         validator: (value) {
-          if (_herdChoice == 'skip') return null;
           final amount = int.tryParse((value ?? '').trim(), radix: 10);
           if (amount == null || amount <= 0) {
             return 'Ingresa una cantidad entera mayor que cero';
@@ -788,7 +691,6 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
     final origins = _activePredios
         .where(
           (predio) =>
-              _id(predio) != _predioId &&
               _transferTropaId != null &&
               widget.existencias.any(
                 (row) =>
@@ -847,6 +749,40 @@ class _FarmSetupFlowState extends State<FarmSetupFlow> {
           ),
         ),
       const SizedBox(height: 12),
+      if (_uso == 'mixto' &&
+          widget.tropas.any(
+            (tropa) =>
+                _id(tropa) == _transferTropaId &&
+                _tipoDeTropa(tropa) == 'general',
+          ))
+        SwitchListTile.adaptive(
+          title: const Text('Separar animales para engorda'),
+          value: _separateForFattening,
+          onChanged: _saving
+              ? null
+              : (value) => setState(() {
+                  _separateForFattening = value;
+                  _quantity.text = _fullOrigin ? '$_availableAtOrigin' : '';
+                }),
+        ),
+      if (_transferToEngorda) ...[
+        TextFormField(
+          key: const Key('setup-destination-herd-name'),
+          controller: _newHerdName,
+          enabled: !_saving,
+          maxLength: 120,
+          decoration: const InputDecoration(
+            labelText: 'Nombre de la nueva tropa de engorda',
+          ),
+          validator: (value) => (value ?? '').trim().isEmpty
+              ? 'Escribe el nombre de la tropa'
+              : null,
+        ),
+        const Text(
+          'La cantidad seleccionada pasa a engorda. El resto permanece en el origen.',
+        ),
+        const SizedBox(height: 12),
+      ],
       TextFormField(
         key: const Key('setup-transfer-quantity'),
         controller: _quantity,

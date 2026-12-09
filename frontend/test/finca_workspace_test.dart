@@ -79,6 +79,7 @@ class FakeFarmRepository implements GanaderoRepository {
   final movimientos = <Record>[];
   final calls = <({String method, String path, Record body})>[];
   final accepted = <String, Record>{};
+  final registrations = <String, Record>{};
   final lastCounts = <String, Record>{
     'p1': {
       'id': 'c1',
@@ -189,24 +190,84 @@ class FakeFarmRepository implements GanaderoRepository {
   @override
   Future<Record> farmPost(String path, Record body) async {
     calls.add((method: 'POST', path: path, body: Map.of(body)));
-    if (path == '/predios') {
-      final item = {
-        'id': 'p${predios.length + 1}',
-        ...body,
-        'archivado': false,
-      };
-      predios.add(item);
-      return {'predio': item};
+    if (path == '/predios' || path == '/tropas') {
+      final requestId = body['request_id'] as String;
+      if (registrations.containsKey(requestId)) {
+        return registrations[requestId]!;
+      }
+      if (movementGate != null) await movementGate!.future;
+      if (rejectMovement != null) throw rejectMovement!;
+      final stock = Map<String, dynamic>.from(body['ganado'] as Map);
+      final amount = stock['cantidad'] as int;
+      if (amount <= 0) {
+        throw ApiException(
+          'Cantidad debe ser positiva',
+          statusCode: 400,
+          path: path,
+        );
+      }
+      final plotId = path == '/predios'
+          ? 'p${predios.length + 1}'
+          : stock['predio_id'] as String;
+      final newHerd = path == '/tropas'
+          ? {'nombre': body['nombre'], 'tipo': body['tipo'] ?? 'general'}
+          : stock['nueva_tropa'] as Map?;
+      final herdId = newHerd == null
+          ? stock['tropa_id'] as String
+          : 't${tropas.length + 1}';
+      if (stock['origen_predio_id'] != null) {
+        final source = existencias.firstWhere(
+          (row) =>
+              row['predio_id'] == stock['origen_predio_id'] &&
+              row['tropa_id'] == stock['origen_tropa_id'],
+        );
+        source['cantidad'] = (source['cantidad'] as int) - amount;
+      }
+      final result = <String, dynamic>{};
+      if (path == '/predios') {
+        final plot = {
+          'id': plotId,
+          ...Map.of(body)
+            ..remove('request_id')
+            ..remove('ganado'),
+          'archivado': false,
+        };
+        predios.add(plot);
+        result['predio'] = plot;
+      }
+      if (newHerd != null) {
+        final herd = {'id': herdId, ...Map<String, dynamic>.from(newHerd)};
+        tropas.add(herd);
+        result['tropa'] = herd;
+      }
+      existencias.add({
+        'predio_id': plotId,
+        'tropa_id': herdId,
+        'cantidad': amount,
+      });
+      movimientos.insert(0, {
+        'request_id': requestId,
+        'tipo': stock['origen_predio_id'] != null
+            ? 'traslado'
+            : newHerd != null
+            ? 'inicial'
+            : 'compra',
+        'cantidad': amount,
+        'predio_id': stock['origen_predio_id'] ?? plotId,
+        'tropa_id': stock['origen_tropa_id'] ?? herdId,
+        if (stock['origen_predio_id'] != null) 'destino_id': plotId,
+      });
+      registrations[requestId] = result;
+      if (timeoutAfterAccept) {
+        timeoutAfterAccept = false;
+        throw TimeoutException('Respuesta perdida');
+      }
+      return result;
     }
     if (path.endsWith('/archivar')) {
       final id = path.split('/')[2];
       predios.firstWhere((item) => item['id'] == id)['archivado'] = true;
       return {'predio': predios.firstWhere((item) => item['id'] == id)};
-    }
-    if (path == '/tropas') {
-      final item = {'id': 't${tropas.length + 1}', ...body};
-      tropas.add(item);
-      return {'tropa': item};
     }
     if (path != '/movimientos') throw StateError('Unexpected POST $path');
     if (rejectMovement != null) throw rejectMovement!;
@@ -588,33 +649,63 @@ void main() {
         find.text('Ingresa una cantidad entera mayor que cero'),
         findsOneWidget,
       );
-      expect(repo.calls.map((call) => call.path).toList(), ['/predios']);
+      expect(repo.calls, isEmpty);
     },
   );
 
-  testWidgets('setup finishes an empty plot without a photo step', (
-    tester,
-  ) async {
-    final repo = FakeFarmRepository();
-    await pumpSetup(tester, repo, hasFarm: true);
-    expect(find.text('Paso 1 de 3'), findsOneWidget);
-    await tester.enterText(find.byKey(const Key('setup-plot-name')), 'Vacío');
-    await tester.enterText(
-      find.byKey(const Key('setup-plot-municipio')),
-      'Trinidad',
-    );
-    await tester.enterText(find.byKey(const Key('setup-plot-superficie')), '5');
-    await tapVisible(tester, find.text('Continuar'));
-    expect(find.text('Paso 2 de 3'), findsOneWidget);
-    await tapVisible(tester, find.text('Continuar'));
-    expect(find.text('Paso 3 de 3'), findsOneWidget);
-    await tapVisible(tester, find.text('Registrar ganado después'));
-    await tapVisible(tester, find.text('Finalizar'));
-    expect(find.byType(FarmSetupFlow), findsNothing);
-    expect(find.text('Registro cerrado'), findsOneWidget);
-    expect(repo.calls.map((call) => call.path).toList(), ['/predios']);
-    expect(repo.predios.last['nombre'], 'Vacío');
-  });
+  testWidgets(
+    'setup rejects empty or zero stock and does not create a partial plot',
+    (tester) async {
+      final repo = FakeFarmRepository();
+      await pumpSetup(tester, repo, hasFarm: true);
+      await tester.enterText(find.byKey(const Key('setup-plot-name')), 'Nuevo');
+      await tester.enterText(
+        find.byKey(const Key('setup-plot-municipio')),
+        'Trinidad',
+      );
+      for (final area in ['0', '-1', 'NaN']) {
+        await tester.enterText(
+          find.byKey(const Key('setup-plot-superficie')),
+          area,
+        );
+        await tapVisible(tester, find.text('Continuar'));
+        expect(
+          find.text('Ingresa una superficie mayor que cero'),
+          findsOneWidget,
+        );
+        expect(repo.calls, isEmpty);
+      }
+      await tester.enterText(
+        find.byKey(const Key('setup-plot-superficie')),
+        '5',
+      );
+      await tapVisible(tester, find.text('Continuar'));
+      await tapVisible(tester, find.text('Continuar'));
+      expect(find.text('Registrar ganado después'), findsNothing);
+      await tester.enterText(
+        find.byKey(const Key('setup-herd-name')),
+        'Novillos nuevos',
+      );
+      for (final amount in ['', '0', '-1', '0.5']) {
+        await tester.enterText(
+          find.byKey(const Key('setup-herd-quantity')),
+          amount,
+        );
+        await tapVisible(tester, find.text('Finalizar'));
+        expect(
+          find.text('Ingresa una cantidad entera mayor que cero'),
+          findsOneWidget,
+        );
+        expect(repo.calls, isEmpty);
+        expect(repo.predios, hasLength(2));
+      }
+      await tester.enterText(find.byKey(const Key('setup-herd-quantity')), '6');
+      await tapVisible(tester, find.text('Finalizar'));
+      expect(find.byType(FarmSetupFlow), findsNothing);
+      expect(repo.calls.single.path, '/predios');
+      expect(repo.existencias.last['cantidad'], 6);
+    },
+  );
 
   testWidgets(
     'setup initial engorda stays initial and a lost response retries without another herd',
@@ -655,17 +746,17 @@ void main() {
       );
       await tester.enterText(find.byKey(const Key('setup-herd-quantity')), '8');
       await tapVisible(tester, find.text('Finalizar'));
-      expect(find.text('Movimiento pendiente de confirmación'), findsOneWidget);
+      expect(find.text('Registro pendiente de confirmación'), findsOneWidget);
       await tapVisible(tester, find.text('Finalizar'));
       expect(find.byType(FarmSetupFlow), findsNothing);
-      expect(repo.calls.where((call) => call.path == '/tropas'), hasLength(1));
+      expect(repo.tropas, hasLength(3));
       final requests = repo.calls
-          .where((call) => call.path == '/movimientos')
+          .where((call) => call.path == '/predios')
           .toList();
       expect(requests, hasLength(2));
       expect(requests.first.body, requests.last.body);
-      expect(requests.first.body['tipo'], 'inicial');
-      expect(repo.accepted, hasLength(1));
+      expect(requests.first.body['ganado']['nueva_tropa']['tipo'], 'engorda');
+      expect(repo.registrations, hasLength(1));
     },
   );
 
@@ -715,13 +806,12 @@ void main() {
     for (final field in ['latitud', 'longitud', 'referencia', 'fotos']) {
       expect(plotCall.body.containsKey(field), isFalse);
     }
-    final herdCall = repo.calls.firstWhere((call) => call.path == '/tropas');
-    expect(herdCall.body['nombre'], 'Terneras');
-    final movement = repo.calls.firstWhere(
-      (call) => call.path == '/movimientos',
-    );
-    expect(movement.body['tipo'], 'inicial');
-    expect(movement.body['cantidad'], 14);
+    expect(plotCall.body['ganado']['nueva_tropa']['nombre'], 'Terneras');
+    expect(plotCall.body['ganado']['cantidad'], 14);
+    expect(repo.calls.map((call) => call.path).toList(), [
+      '/finca',
+      '/predios',
+    ]);
     expect(
       repo.existencias.firstWhere((row) => row['tropa_id'] == 't2')['cantidad'],
       14,
@@ -777,13 +867,10 @@ void main() {
       );
       await tapVisible(tester, find.text('Finalizar'));
       expect(find.byType(FarmSetupFlow), findsNothing);
-      final movement = repo.calls.firstWhere(
-        (call) => call.path == '/movimientos',
-      );
-      expect(movement.body['tipo'], 'traslado');
-      expect(movement.body['predio_id'], 'p1');
-      expect(movement.body['destino_id'], 'p3');
-      expect(movement.body['cantidad'], 5);
+      final stock = repo.calls.single.body['ganado'];
+      expect(stock['origen_predio_id'], 'p1');
+      expect(stock['origen_tropa_id'], 't1');
+      expect(stock['cantidad'], 5);
       expect(repo.existencias.first['cantidad'], 7);
       expect(
         repo.existencias.firstWhere(
@@ -1357,6 +1444,168 @@ void main() {
     },
   );
 
+  testWidgets(
+    'new herd requires positive integer cattle and an assigned plot',
+    (tester) async {
+      final repo = FakeFarmRepository();
+      await pumpFarm(tester, repo);
+      await tester.tap(find.text('Tropas'));
+      await tester.pumpAndSettle();
+      await tapVisible(tester, find.text('Nueva tropa'));
+      await tapVisible(tester, find.text('Crear tropa y asignar ganado'));
+      expect(repo.calls, isEmpty);
+      await tester.enterText(find.byKey(const Key('herd-name')), 'Nuevos');
+      await selectDropdown(
+        tester,
+        find.byWidgetPredicate(
+          (w) =>
+              w is DropdownButtonFormField<String> &&
+              w.decoration.labelText == 'Predio de asignación',
+        ),
+        'Potrero Norte',
+      );
+      for (final quantity in ['', '0', '-1', '1.5', '1000001']) {
+        await tester.enterText(
+          find.byKey(const Key('herd-quantity')),
+          quantity,
+        );
+        await tapVisible(tester, find.text('Crear tropa y asignar ganado'));
+        expect(repo.calls, isEmpty);
+      }
+      await tester.enterText(find.byKey(const Key('herd-quantity')), '1');
+      await tapVisible(tester, find.text('Crear tropa y asignar ganado'));
+      expect(repo.calls.single.body['ganado'], {
+        'predio_id': 'p1',
+        'cantidad': 1,
+      });
+      expect(repo.tropas, hasLength(2));
+    },
+  );
+
+  testWidgets(
+    'new herd retries a lost confirmation without duplicating cattle',
+    (tester) async {
+      final repo = FakeFarmRepository()..timeoutAfterAccept = true;
+      await pumpFarm(tester, repo);
+      await tester.tap(find.text('Tropas'));
+      await tester.pumpAndSettle();
+      await tapVisible(tester, find.text('Nueva tropa'));
+      await tester.enterText(find.byKey(const Key('herd-name')), 'Nuevos');
+      await selectDropdown(
+        tester,
+        find.byWidgetPredicate(
+          (w) =>
+              w is DropdownButtonFormField<String> &&
+              w.decoration.labelText == 'Predio de asignación',
+        ),
+        'Potrero Norte',
+      );
+      await tester.enterText(find.byKey(const Key('herd-quantity')), '4');
+      await tapVisible(tester, find.text('Crear tropa y asignar ganado'));
+      expect(find.text('Registro pendiente de confirmación'), findsOneWidget);
+      await tapVisible(tester, find.text('Reintentar guardado'));
+      expect(repo.calls, hasLength(2));
+      expect(repo.calls.first.body, repo.calls.last.body);
+      expect(repo.registrations, hasLength(1));
+      expect(
+        repo.existencias
+            .where((row) => row['tropa_id'] == 't2')
+            .single['cantidad'],
+        4,
+      );
+    },
+  );
+
+  testWidgets('new engorda herd can select part of an existing general herd', (
+    tester,
+  ) async {
+    final repo = FakeFarmRepository();
+    repo.predios.first['max_tropas'] = 1;
+    await pumpFarm(tester, repo);
+    await tester.tap(find.text('Tropas'));
+    await tester.pumpAndSettle();
+    await tapVisible(tester, find.text('Nueva tropa'));
+    await tester.enterText(find.byKey(const Key('herd-name')), 'Seleccionados');
+    await selectDropdown(tester, find.byKey(const Key('herd-type')), 'Engorda');
+    await selectDropdown(
+      tester,
+      find.byKey(const Key('herd-entry-mode')),
+      'Ganado ya registrado',
+    );
+    await selectDropdown(
+      tester,
+      find.byWidgetPredicate(
+        (w) =>
+            w is DropdownButtonFormField<String> &&
+            w.decoration.labelText == 'Tropa y predio de origen',
+      ),
+      'Novillos · Potrero Norte',
+    );
+    final target = find.byWidgetPredicate(
+      (w) =>
+          w is DropdownButtonFormField<String> &&
+          w.decoration.labelText == 'Predio de asignación',
+    );
+    expect(dropdownValues(tester, target), ['p2']);
+    await selectDropdown(tester, target, 'La Quebrada');
+    expect(
+      tester
+          .widget<TextField>(
+            find.descendant(
+              of: find.byKey(const Key('herd-quantity')),
+              matching: find.byType(TextField),
+            ),
+          )
+          .readOnly,
+      isFalse,
+    );
+    await tester.enterText(find.byKey(const Key('herd-quantity')), '5');
+    await tapVisible(tester, find.text('Crear tropa y asignar ganado'));
+    expect(repo.existencias.first['cantidad'], 7);
+    expect(
+      repo.existencias.fold<int>(0, (sum, row) => sum + row['cantidad'] as int),
+      15,
+    );
+    expect(repo.calls.single.body['ganado'], {
+      'predio_id': 'p2',
+      'cantidad': 5,
+      'origen_predio_id': 'p1',
+      'origen_tropa_id': 't1',
+    });
+  });
+
+  testWidgets(
+    'new herd never offers full plots or rotation as an engorda destination',
+    (tester) async {
+      final repo = FakeFarmRepository();
+      repo.tropas.add({'id': 't2', 'nombre': 'Terminacion', 'tipo': 'engorda'});
+      repo.existencias.add({
+        'predio_id': 'p2',
+        'tropa_id': 't2',
+        'cantidad': 3,
+      });
+      await pumpFarm(tester, repo);
+      await tester.tap(find.text('Tropas'));
+      await tester.pumpAndSettle();
+      await tapVisible(tester, find.text('Nueva tropa'));
+      await tester.enterText(find.byKey(const Key('herd-name')), 'Sin cupo');
+      await selectDropdown(
+        tester,
+        find.byKey(const Key('herd-type')),
+        'Engorda',
+      );
+      final target = find.byWidgetPredicate(
+        (w) =>
+            w is DropdownButtonFormField<String> &&
+            w.decoration.labelText == 'Predio de asignación',
+      );
+      expect(dropdownValues(tester, target), isEmpty);
+      await tester.enterText(find.byKey(const Key('herd-quantity')), '5');
+      await tapVisible(tester, find.text('Crear tropa y asignar ganado'));
+      expect(repo.calls, isEmpty);
+    },
+  );
+
   testWidgets('troop editor allows classifying a herd as engorda', (
     tester,
   ) async {
@@ -1367,9 +1616,21 @@ void main() {
     await tapVisible(tester, find.text('Nueva tropa'));
     await tester.enterText(find.byKey(const Key('herd-name')), 'Engordando');
     await selectDropdown(tester, find.byKey(const Key('herd-type')), 'Engorda');
-    await tapVisible(tester, find.text('Crear tropa'));
+    await selectDropdown(
+      tester,
+      find.byWidgetPredicate(
+        (w) =>
+            w is DropdownButtonFormField<String> &&
+            w.decoration.labelText == 'Predio de asignación',
+      ),
+      'La Quebrada',
+    );
+    await tester.enterText(find.byKey(const Key('herd-quantity')), '4');
+    await tapVisible(tester, find.text('Crear tropa y asignar ganado'));
     expect(repo.calls.last.path, '/tropas');
-    expect(repo.calls.last.body, {'nombre': 'Engordando', 'tipo': 'engorda'});
+    expect(repo.calls.last.body['nombre'], 'Engordando');
+    expect(repo.calls.last.body['tipo'], 'engorda');
+    expect(repo.calls.last.body['ganado'], {'predio_id': 'p2', 'cantidad': 4});
   });
 
   testWidgets(
@@ -1463,10 +1724,25 @@ void main() {
       expect(find.text('Eliminar tropa'), findsNothing);
       await tapVisible(tester, find.text('Nueva tropa'));
       await tester.enterText(find.byKey(const Key('herd-name')), 'Terneras');
-      await tapVisible(tester, find.text('Crear tropa'));
+      await selectDropdown(
+        tester,
+        find.byWidgetPredicate(
+          (w) =>
+              w is DropdownButtonFormField<String> &&
+              w.decoration.labelText == 'Predio de asignación',
+        ),
+        'La Quebrada',
+      );
+      await tester.enterText(find.byKey(const Key('herd-quantity')), '4');
+      await tapVisible(tester, find.text('Crear tropa y asignar ganado'));
       expect(repo.calls.last.method, 'POST');
       expect(repo.calls.last.path, '/tropas');
-      expect(repo.calls.last.body, {'nombre': 'Terneras', 'tipo': 'general'});
+      expect(repo.calls.last.body['nombre'], 'Terneras');
+      expect(repo.calls.last.body['tipo'], 'general');
+      expect(repo.calls.last.body['ganado'], {
+        'predio_id': 'p2',
+        'cantidad': 4,
+      });
       expect(repo.tropas.last['nombre'], 'Terneras');
     },
   );
@@ -1524,6 +1800,144 @@ void main() {
       expect(find.text('Alcance: todo el predio'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'new engorda plot can be registered by partial selection from general cattle',
+    (tester) async {
+      final repo = FakeFarmRepository();
+      repo.predios.first['max_tropas'] = 1;
+      await pumpSetup(
+        tester,
+        repo,
+        hasFarm: true,
+        predios: repo.predios,
+        tropas: repo.tropas,
+        existencias: repo.existencias,
+      );
+      await tester.enterText(
+        find.byKey(const Key('setup-plot-name')),
+        'Engorda nuevo',
+      );
+      await tester.enterText(
+        find.byKey(const Key('setup-plot-municipio')),
+        'Trinidad',
+      );
+      await tester.enterText(
+        find.byKey(const Key('setup-plot-superficie')),
+        '10',
+      );
+      await selectDropdown(
+        tester,
+        find.byKey(const Key('setup-plot-uso')),
+        'Engorda',
+      );
+      await tapVisible(tester, find.text('Continuar'));
+      await tapVisible(tester, find.text('Continuar'));
+      await tapVisible(tester, find.text('Trasladar ganado ya registrado'));
+      await selectDropdown(
+        tester,
+        find.byKey(const Key('setup-transfer-tropa')),
+        'Novillos · Tropa general',
+      );
+      await selectDropdown(
+        tester,
+        find.byKey(const Key('setup-transfer-origin')),
+        'Potrero Norte',
+      );
+      await tester.enterText(
+        find.byKey(const Key('setup-destination-herd-name')),
+        'Seleccionados',
+      );
+      await tester.enterText(
+        find.byKey(const Key('setup-transfer-quantity')),
+        '5',
+      );
+      await tapVisible(tester, find.text('Finalizar'));
+      expect(find.byType(FarmSetupFlow), findsNothing);
+      expect(repo.calls.single.body['ganado'], {
+        'cantidad': 5,
+        'origen_predio_id': 'p1',
+        'origen_tropa_id': 't1',
+        'nueva_tropa': {'nombre': 'Seleccionados', 'tipo': 'engorda'},
+      });
+      expect(repo.existencias.first['cantidad'], 7);
+      expect(repo.existencias.last['cantidad'], 5);
+    },
+  );
+
+  testWidgets(
+    'editing a plot rejects zero hectares without changing inventory',
+    (tester) async {
+      final repo = FakeFarmRepository();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: phoneTheme(),
+          home: PredioEditor(repo: repo, item: repo.predios.first),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final area = find.byKey(const Key('predio-superficie_ha'));
+      await tester.enterText(area, '0');
+      await tapVisible(tester, find.text('Guardar cambios'));
+      expect(repo.calls, isEmpty);
+      expect(repo.predios.first['superficie_ha'], 42);
+    },
+  );
+
+  testWidgets(
+    'sold-out engorda plot opens movements without an invalid herd selection',
+    (tester) async {
+      final repo = FakeFarmRepository();
+      repo.predios.first['uso'] = 'engorda';
+      repo.predios[1]['archivado'] = true;
+      repo.tropas.first['tipo'] = 'engorda';
+      repo.existencias.first['cantidad'] = 0;
+      await pumpFarm(tester, repo);
+      await tapVisible(tester, find.byKey(const Key('movement-p1')));
+      expect(tester.takeException(), isNull);
+      expect(
+        dropdownValues(tester, find.byKey(const Key('movement-tropa'))),
+        isEmpty,
+      );
+      await tester.enterText(find.byKey(const Key('movement-quantity')), '1');
+      await tapVisible(tester, find.text('Confirmar movimiento'));
+      expect(repo.calls, isEmpty);
+    },
+  );
+
+  testWidgets('new herd phone render shows plot and required cattle', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 920);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await pumpFarm(tester, FakeFarmRepository());
+    await tester.tap(find.text('Tropas'));
+    await tester.pumpAndSettle();
+    await tapVisible(tester, find.text('Nueva tropa'));
+    await tester.enterText(
+      find.byKey(const Key('herd-name')),
+      'Novillos nuevos',
+    );
+    await selectDropdown(
+      tester,
+      find.byWidgetPredicate(
+        (w) =>
+            w is DropdownButtonFormField<String> &&
+            w.decoration.labelText == 'Predio de asignación',
+      ),
+      'Potrero Norte',
+    );
+    await tester.enterText(find.byKey(const Key('herd-quantity')), '12');
+    FocusManager.instance.primaryFocus?.unfocus();
+    await tester.pumpAndSettle();
+    await expectLater(
+      find.byType(Scaffold).last,
+      matchesGoldenFile('goldens/new_herd_assigned.png'),
+    );
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('setup details phone render only shows retained fields', (
     tester,

@@ -118,18 +118,118 @@ function harness({ trackQueryChanges = true } = {}) {
         put(`IotDevices/${process.env.IOT_DEVICE_ID || 'jetson-01'}`, { uid, session_id, lease_until: Math.floor(Date.now() / 1000) + expires });
         put(`IotSessions/${session_id}`, { uid, predio_id, tropa_id, status: 'PENDING', ...extra });
     }
-    return { docs, db, service, move, seed, put, lease, attempts: () => attempts, failCommit: () => { failCommit = true; } };
+    let registrationId = 50000;
+    const plotInput = (data = {}) => ({ nombre: 'Nuevo', municipio: 'Local', superficie_ha: 10,
+        request_id: requestId(registrationId++), ganado: { cantidad: 1, nueva_tropa: { nombre: 'Inicial', tipo: data.uso === 'engorda' ? 'engorda' : 'general' } }, ...data });
+    const herdInput = (data = {}) => ({ request_id: requestId(registrationId++), ganado: { predio_id: 'p1', cantidad: 1 }, ...data });
+    const registerPlot = (data) => service.createPlot('user', plotInput(data));
+    const registerHerd = (data) => service.createHerd('user', herdInput(data));
+    return { docs, db, service, move, seed, put, lease, plotInput, herdInput, registerPlot, registerHerd, attempts: () => attempts, failCommit: () => { failCommit = true; } };
 }
 
 const rejects = (promise, status) => assert.rejects(promise, error => error.status === status);
 const stock = (h, predioId = 'p1', tropaId = 't1') => h.docs.get(`${ROOT}/Existencias/${balanceId(predioId, tropaId)}`)?.cantidad || 0;
 
+test('altas exigen hectareas y ganado positivos antes de escribir cualquier documento', async () => {
+    const h = harness();
+    const before = structuredClone([...h.docs]);
+    for (const cantidad of [0, -1, 0.5, '5', null, NaN, Infinity, 1000001]) {
+        await rejects(h.registerPlot({ ganado: { cantidad, nueva_tropa: { nombre: 'Nueva' } } }), 400);
+        await rejects(h.registerHerd({ nombre: 'Nueva', ganado: { cantidad, predio_id: 'p1' } }), 400);
+    }
+    for (const superficie_ha of [0, -1, null, '10', NaN, Infinity]) await rejects(h.registerPlot({ superficie_ha }), 400);
+    await rejects(h.service.createPlot('user', { nombre: 'Vacio', municipio: 'Local', superficie_ha: 10 }), 400);
+    await rejects(h.service.createHerd('user', { nombre: 'Vacia', tipo: 'general' }), 400);
+    assert.deepEqual([...h.docs], before);
+});
+
+test('alta de predio crea tropa, existencia y movimiento una sola vez aunque se reintente', async () => {
+    const h = harness();
+    const input = h.plotInput({ ganado: { cantidad: 80, nueva_tropa: { nombre: 'Novillos', tipo: 'general' } } });
+    const [a, b] = await Promise.all([h.service.createPlot('user', input), h.service.createPlot('user', input)]);
+    assert.deepEqual(a, b);
+    assert.equal(stock(h, a.id, a.id), 80);
+    assert.equal(h.docs.get(`${ROOT}/Tropas/${a.id}`).nombre, 'Novillos');
+    assert.equal([...h.docs.keys()].filter(path => path.startsWith(`${ROOT}/Movimientos/`)).length, 1);
+    await rejects(h.service.createPlot('user', { ...input, ganado: { ...input.ganado, cantidad: 81 } }), 409);
+    await h.move({ tipo: 'venta', predio_id: a.id, tropa_id: a.id, cantidad: 80 });
+    assert.equal(stock(h, a.id, a.id), 0, 'Una salida real puede vaciar el predio');
+    await h.service.createPlot('user', input);
+    assert.equal(stock(h, a.id, a.id), 0, 'El reintento del alta no repone ganado vendido');
+});
+
+test('alta rechazada no deja tropas vacias, predios parciales ni movimientos', async () => {
+    const h = harness();
+    const before = structuredClone([...h.docs]);
+    await rejects(h.registerPlot({ uso: 'rotacion', ganado: { cantidad: 5, nueva_tropa: { nombre: 'Engorda', tipo: 'engorda' } } }), 409);
+    await rejects(h.registerHerd({ nombre: 'Nueva', ganado: { cantidad: 5, predio_id: 'missing' } }), 404);
+    await rejects(h.service.createHerd('other', h.herdInput({ nombre: 'Ajena' })), 404);
+    h.failCommit();
+    await assert.rejects(h.registerPlot(), /commit unavailable/);
+    assert.deepEqual([...h.docs], before);
+});
+
+test('crear tropa exige asignacion compatible, cupos y desbloqueo del conteo', async () => {
+    const h = harness();
+    h.seed('Predios', 'p1', { nombre: 'Rotacion', uso: 'rotacion', max_tropas: 1 });
+    await rejects(h.registerHerd({ nombre: 'Engorda', tipo: 'engorda' }), 409);
+    const herd = await h.registerHerd({ nombre: 'General' });
+    assert.equal(stock(h, 'p1', herd.id), 1);
+    await rejects(h.registerHerd({ nombre: 'Segunda' }), 409);
+    const locked = harness();
+    locked.lease({ tropa_id: null });
+    await rejects(locked.registerHerd({ nombre: 'Durante conteo' }), 409);
+    assert.equal([...locked.docs.keys()].filter(path => path.startsWith(`${ROOT}/Registros/`)).length, 0);
+});
+
+test('alta por seleccion para engorda descuenta del origen y conserva el total', async () => {
+    const h = harness();
+    h.seed('Predios', 'p1', { nombre: 'Rotacion', uso: 'rotacion', max_tropas: 1 });
+    await h.move({ cantidad: 80 });
+    const input = h.plotInput({ uso: 'engorda', ganado: {
+        cantidad: 30, origen_predio_id: 'p1', origen_tropa_id: 't1', nueva_tropa: { nombre: 'Seleccion', tipo: 'engorda' },
+    } });
+    const plot = await h.service.createPlot('user', input);
+    await h.service.createPlot('user', input);
+    assert.equal(stock(h), 50);
+    assert.equal(stock(h, plot.id, plot.id), 30);
+    const filter = await h.service.listMovements('user', { tropa_id: plot.id });
+    assert.equal(filter.movimientos.length, 1, 'El historial incluye la tropa de destino');
+    await rejects(h.registerHerd({ nombre: 'Retorno', tipo: 'general', ganado: {
+        cantidad: 5, predio_id: 'p2', origen_predio_id: plot.id, origen_tropa_id: plot.id,
+    } }), 409);
+});
+
+test('altas concurrentes no sobreocupan ni crean tropas sin saldo', async () => {
+    const h = harness({ trackQueryChanges: false });
+    h.seed('Predios', 'p1', { nombre: 'Uno', uso: 'mixto', max_tropas: 1 });
+    const before = new Set(h.docs.keys());
+    const results = await Promise.allSettled([h.registerHerd({ nombre: 'Uno' }), h.registerHerd({ nombre: 'Dos' })]);
+    assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+    assert.equal(results.filter(result => result.status === 'rejected' && result.reason.status === 409).length, 1);
+    const created = [...h.docs.keys()].filter(path => path.startsWith(`${ROOT}/Tropas/`) && !before.has(path));
+    assert.equal(created.length, 1);
+    const id = created[0].split('/').at(-1);
+    assert.equal(stock(h, 'p1', id), 1);
+});
+
+test('traslados concurrentes al registrar predios no descuentan dos veces el mismo saldo', async () => {
+    const h = harness();
+    await h.move({ cantidad: 10 });
+    const input = () => h.plotInput({ ganado: { cantidad: 10, tropa_id: 't1', origen_tropa_id: 't1', origen_predio_id: 'p1' } });
+    const results = await Promise.allSettled([h.service.createPlot('user', input()), h.service.createPlot('user', input())]);
+    assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+    assert.equal(results.filter(result => result.status === 'rejected' && result.reason.status === 409).length, 1);
+    assert.equal(stock(h), 0);
+    assert.equal([...h.docs].filter(([path]) => path.startsWith(`${ROOT}/Existencias/`)).reduce((sum, [, row]) => sum + row.cantidad, 0), 10);
+});
+
 test('cupos: nuevos predios admiten uno por defecto y solo 1 o 2 son validos', async () => {
     const h = harness();
     const input = { nombre: 'Predio', municipio: 'Local', superficie_ha: 10 };
-    assert.equal((await h.service.createPlot('user', input)).max_tropas, 1);
-    assert.equal((await h.service.createPlot('user', { ...input, max_tropas: 2 })).max_tropas, 2);
-    for (const max_tropas of [null, 0, 3, '2', 1.5, false]) await rejects(h.service.createPlot('user', { ...input, max_tropas }), 400);
+    assert.equal((await h.registerPlot(input)).max_tropas, 1);
+    assert.equal((await h.registerPlot({ ...input, max_tropas: 2 })).max_tropas, 2);
+    for (const max_tropas of [null, 0, 3, '2', 1.5, false]) await rejects(h.registerPlot({ ...input, max_tropas }), 400);
 });
 
 test('cupos cuentan ids positivos: misma tropa suma, segunda requiere permiso, tercera se rechaza', async () => {
@@ -234,7 +334,7 @@ test('finca permite onboarding vacio, guarda nombre y aisla propietarios', async
 
 test('predios y tropas: metadatos vigentes y actualizacion parcial', async () => {
     const h = harness();
-    const first = await h.service.createPlot('user', { nombre: ' Norte ', municipio: 'Local', superficie_ha: 10 });
+    const first = await h.registerPlot({ nombre: ' Norte ', municipio: 'Local', superficie_ha: 10 });
     assert.equal(Object.hasOwn(first, 'fotos'), false);
     assert.equal(first.archivado, false);
     assert.equal(first.uso, 'mixto');
@@ -243,7 +343,7 @@ test('predios y tropas: metadatos vigentes y actualizacion parcial', async () =>
         nombre: 'Sur', municipio: 'Trinidad', superficie_ha: 123.5, uso: 'engorda', departamento: 'Beni',
         comunidad: 'Palmar', observaciones: 'Agua disponible',
     };
-    const plot = await h.service.createPlot('user', metadata);
+    const plot = await h.registerPlot(metadata);
     assert.deepEqual(plot, { id: plot.id, ...metadata, archivado: false, max_tropas: 1 });
     const updated = await h.service.updatePlot('user', plot.id, { municipio: 'San Javier' });
     assert.equal(updated.municipio, 'San Javier');
@@ -252,7 +352,7 @@ test('predios y tropas: metadatos vigentes y actualizacion parcial', async () =>
     assert.deepEqual(await h.service.updatePlot('user', plot.id, {}), updated);
     assert.ok((await h.service.listPlots('user')).some(item => item.id === plot.id));
     assert.deepEqual(await h.service.listPlots('other'), []);
-    const herd = await h.service.createHerd('user', { nombre: ' Novillos ' });
+    const herd = await h.registerHerd({ nombre: ' Novillos ' });
     assert.deepEqual(herd, { id: herd.id, nombre: 'Novillos', tipo: 'general' });
     assert.ok((await h.service.listHerds('user')).some(item => item.id === herd.id));
     assert.deepEqual(await h.service.listHerds('other'), []);
@@ -268,7 +368,10 @@ test('validacion de predios rechaza formatos, coordenadas, fotos, campos extra y
             { fotos: ['file:///etc/passwd'] }, { fotos: [42] }, { fotos: Array(21).fill('https://x.org') },
             { fotos: ['no-url'] }, { archivado: true }, { archivado: 'false' }, { saldo: 30 },
         ].map(data => ({ nombre: 'Campo', municipio: 'Local', superficie_ha: 10, ...data }))];
-    for (const data of invalid) await rejects(h.service.createPlot('user', data), 400);
+    for (const data of invalid) {
+        const input = data && !Array.isArray(data) ? { request_id: requestId(999), ganado: { cantidad: 1, nueva_tropa: { nombre: 'Nueva' } }, ...data } : data;
+        await rejects(h.service.createPlot('user', input), 400);
+    }
     for (const data of [null, {}, { nombre: 'x', propietario: 'other' }]) await rejects(h.service.createHerd('user', data), 400);
     await rejects(h.service.updatePlot('user', 'p1', { archivado: true }), 400);
 });
@@ -675,7 +778,7 @@ test('cambiar uso de predio o tipo de tropa exige existencias compatibles', asyn
     await h.move({ predio_id: 'rot', tropa_id: 'general', tipo: 'venta', cantidad: 3 });
     assert.equal((await h.service.updateHerd('user', 'general', { tipo: 'engorda' })).tipo, 'engorda');
     assert.equal((await h.service.updatePlot('user', 'mix', { uso: 'engorda' })).uso, 'engorda');
-    assert.equal((await h.service.createHerd('user', { nombre: 'Sin tipo' })).tipo, 'general');
+    assert.equal((await h.registerHerd({ nombre: 'Sin tipo' })).tipo, 'general');
     await rejects(h.service.createHerd('user', { nombre: 'Malo', tipo: 'otro' }), 400);
 });
 
@@ -718,16 +821,19 @@ test('router cumple rutas, wrappers y status; GET movimientos entrega envelope p
     const router = createFarmRouter(h.service);
     assert.deepEqual(await request(router, 'GET', '/finca'), { status: 200, body: { finca: { id: 'general', nombre: '' } } });
     assert.deepEqual((await request(router, 'PUT', '/finca', { nombre: 'Campo' })).body, { finca: { id: 'general', nombre: 'Campo' } });
-    const plot = await request(router, 'POST', '/predios', { nombre: 'Nuevo', municipio: 'Local', superficie_ha: 10 });
+    const plot = await request(router, 'POST', '/predios', h.plotInput());
     assert.equal(plot.status, 201);
     const id = plot.body.predio.id;
     assert.equal(Object.hasOwn(plot.body.predio, 'fotos'), false);
     assert.equal((await request(router, 'PUT', `/predios/${id}`, { nombre: 'Editado' })).body.predio.nombre, 'Editado');
+    assert.equal((await request(router, 'POST', `/predios/${id}/archivar`)).status, 409);
+    await h.move({ tipo: 'venta', predio_id: id, tropa_id: id, cantidad: 1 });
     assert.equal((await request(router, 'POST', `/predios/${id}/archivar`)).body.predio.archivado, true);
     assert.ok(Array.isArray((await request(router, 'GET', '/predios')).body.predios));
-    assert.equal((await request(router, 'POST', '/tropas', { nombre: 'Nueva' })).status, 201);
+    assert.equal((await request(router, 'POST', '/tropas', h.herdInput({ nombre: 'Nueva' }))).status, 201);
     assert.ok(Array.isArray((await request(router, 'GET', '/tropas')).body.tropas));
-    assert.deepEqual((await request(router, 'GET', '/existencias')).body, { existencias: [] });
+    assert.ok(Array.isArray((await request(router, 'GET', '/existencias')).body.existencias));
+    for (const path of h.docs.keys()) if (path.startsWith(`${ROOT}/Movimientos/`)) h.docs.delete(path);
     const movement = await request(router, 'POST', '/movimientos', { request_id: requestId(1), tipo: 'compra', predio_id: 'p1', tropa_id: 't1', cantidad: 3 });
     assert.equal(movement.status, 201);
     assert.equal(movement.body.movimiento.cantidad, 3);
